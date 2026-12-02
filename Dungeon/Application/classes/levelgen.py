@@ -89,14 +89,20 @@ def generate_level(
     structures: list | None = None,
     terrain_features: list | None = None,
     water_density: str = "small",
+    flora: str = "normal",
 ) -> LevelLayout:
     """Pick a random generator and produce one floor.
 
     Deeper floors are more likely to use complex layouts and are slightly larger.
     layout_hint biases algorithm selection: "cave" | "rooms" | "bsp" | "any".
-    structures / terrain_features are LLM-supplied biome hints passed to scenery generation.
-    water_density controls ambient pond size: "small" | "medium" | "large".
+    The remaining arguments come from the floor's biome theme and drive scenery:
+      structures       - blueprint names from STRUCTURE_CATALOG
+      terrain_features - "water_pools" | "lava_pools" | "chasms"
+      water_density    - "none" | "small" | "medium" | "large" (ponds + puddles)
+      flora            - "none" | "sparse" | "normal" | "lush" (trees, grass, shrubs)
     """
+    scenery = dict(structures=structures, terrain_features=terrain_features,
+                   water_density=water_density, flora=flora)
     w = random.randint(config.map.min_width, config.map.max_width)
     h = random.randint(config.map.min_height, config.map.max_height)
 
@@ -106,11 +112,11 @@ def generate_level(
     choice = random.choices(list(weights.keys()), weights=list(weights.values()), k=1)[0]
 
     if choice == "cave":
-        layout = _generate_cave(w, h, is_last, structures=structures, terrain_features=terrain_features, water_density=water_density)
+        layout = _generate_cave(w, h, is_last, scenery=scenery)
     elif choice == "bsp":
-        layout = _generate_bsp(w, h, is_last, structures=structures, terrain_features=terrain_features, water_density=water_density)
+        layout = _generate_bsp(w, h, is_last, scenery=scenery)
     else:
-        layout = _generate_rooms(w, h, is_last, structures=structures, terrain_features=terrain_features, water_density=water_density)
+        layout = _generate_rooms(w, h, is_last, scenery=scenery)
     _finalize_connectivity(layout, is_last)
     return layout
 
@@ -219,9 +225,7 @@ def _finalize_connectivity(layout, is_last: bool) -> None:
 
 # ------------------------------------------------------------ rooms & corridors
 
-def _generate_rooms(w: int, h: int, is_last: bool,
-                    structures=None, terrain_features=None,
-                    water_density: str = "small") -> LevelLayout:
+def _generate_rooms(w: int, h: int, is_last: bool, scenery: dict | None = None) -> LevelLayout:
     """Classic rooms-and-corridors with a mix of rectangular and oval rooms."""
     grid = [[T.WALL for _ in range(w)] for _ in range(h)]
     layout = LevelLayout(w, h)
@@ -249,17 +253,13 @@ def _generate_rooms(w: int, h: int, is_last: bool,
 
     layout.terrain = grid
     layout.rooms = rooms
-    _place_stairs_and_vault(layout, grid, rooms, interior_floor, is_last, w, h,
-                            structures=structures, terrain_features=terrain_features,
-                            water_density=water_density)
+    _place_stairs_and_vault(layout, grid, rooms, interior_floor, is_last, w, h, scenery=scenery)
     return layout
 
 
 # ---------------------------------------------------------- cellular automata
 
-def _generate_cave(w: int, h: int, is_last: bool,
-                   structures=None, terrain_features=None,
-                   water_density: str = "small") -> LevelLayout:
+def _generate_cave(w: int, h: int, is_last: bool, scenery: dict | None = None) -> LevelLayout:
     """Organic cave system via cellular automata with noise caverns."""
     grid = [[T.WALL for _ in range(w)] for _ in range(h)]
     layout = LevelLayout(w, h)
@@ -324,9 +324,7 @@ def _generate_cave(w: int, h: int, is_last: bool,
             grid[gy][gx] = T.STAIRS_DOWN
 
     _place_cave_vault(layout, grid, interior_floor, is_last, w, h)
-    _scatter_scenery(layout, grid, w, h,
-                     structures=structures, terrain_features=terrain_features,
-                     water_density=water_density)
+    _scatter_scenery(layout, grid, w, h, **(scenery or {}))
     _build_floor_cells(layout, grid, w, h)
     return layout
 
@@ -341,9 +339,7 @@ class _BSPNode:
         self.room: Room | None = None
 
 
-def _generate_bsp(w: int, h: int, is_last: bool,
-                  structures=None, terrain_features=None,
-                  water_density: str = "small") -> LevelLayout:
+def _generate_bsp(w: int, h: int, is_last: bool, scenery: dict | None = None) -> LevelLayout:
     """BSP-based layout: tree of partitions generates varied, interlocking rooms."""
     grid = [[T.WALL for _ in range(w)] for _ in range(h)]
     layout = LevelLayout(w, h)
@@ -364,9 +360,7 @@ def _generate_bsp(w: int, h: int, is_last: bool,
 
     layout.terrain = grid
     layout.rooms = rooms
-    _place_stairs_and_vault(layout, grid, rooms, interior_floor, is_last, w, h,
-                            structures=structures, terrain_features=terrain_features,
-                            water_density=water_density)
+    _place_stairs_and_vault(layout, grid, rooms, interior_floor, is_last, w, h, scenery=scenery)
     return layout
 
 
@@ -436,8 +430,7 @@ def _bsp_leaf_center(node: _BSPNode) -> tuple[int, int] | None:
 # ------------------------------------------------------------ shared utilities
 
 def _place_stairs_and_vault(layout, grid, rooms, interior_floor, is_last, w, h,
-                            structures=None, terrain_features=None,
-                            water_density: str = "small") -> None:
+                            scenery: dict | None = None) -> None:
     if not rooms:
         return
     layout.stairs_up = rooms[0].center
@@ -472,9 +465,7 @@ def _place_stairs_and_vault(layout, grid, rooms, interior_floor, is_last, w, h,
         if candidates:
             _carve_temple(layout, grid, random.choice(candidates))
 
-    _scatter_scenery(layout, grid, w, h,
-                     structures=structures, terrain_features=terrain_features,
-                     water_density=water_density)
+    _scatter_scenery(layout, grid, w, h, **(scenery or {}))
     _build_floor_cells(layout, grid, w, h)
 
 
@@ -612,6 +603,9 @@ def _borders_interior(interior_floor, y: int, x: int) -> bool:
 
 _SPECIAL_TERRAIN = {T.STAIRS_UP, T.STAIRS_DOWN, T.DOOR_CLOSED, T.DOOR_OPEN, T.SECRET_DOOR}
 
+WATER_LEVELS = ("none", "small", "medium", "large")
+FLORA_LEVELS = ("none", "sparse", "normal", "lush")
+
 
 def _scatter_scenery(
     layout: LevelLayout,
@@ -621,8 +615,19 @@ def _scatter_scenery(
     structures: list | None = None,
     terrain_features: list | None = None,
     water_density: str = "small",
+    flora: str = "normal",
 ) -> None:
-    """Post-process the grid: add ponds, trees, grass/mud, floor features, then structures."""
+    """Post-process the grid so the floor looks like its biome.
+
+    Order matters: big terrain (ponds, biome pools, puddles) first, then structures, then
+    vegetation - each later pass only paints plain FLOOR, so earlier work is never overwritten.
+    Cave maps have no rooms, so open caverns stand in for rooms (see _cave_pockets).
+    """
+    if water_density not in WATER_LEVELS:
+        water_density = "small"
+    if flora not in FLORA_LEVELS:
+        flora = "normal"
+
     protected: set[tuple[int, int]] = set()
     for pos in (layout.stairs_up, layout.stairs_down):
         if pos:
@@ -632,15 +637,18 @@ def _scatter_scenery(
     if layout.altar:
         protected.update(_near(layout.altar[0], layout.altar[1], 2, w, h))
 
-    _place_ponds(layout, grid, protected, w, h, water_density=water_density)
-    _place_trees(layout, grid, protected, w, h)
-    _place_grass_and_mud(layout, grid, protected, w, h)
-    _place_floor_features(layout, grid, protected, w, h)
+    rooms = layout.rooms or _cave_pockets(grid, w, h, protected)
 
+    _place_ponds(grid, rooms, protected, water_density)
     if terrain_features:
-        _apply_terrain_features(layout, grid, protected, w, h, terrain_features)
+        _apply_terrain_features(grid, rooms, protected, terrain_features)
+    _place_puddles(grid, protected, w, h, water_density)
     if structures:
-        _place_structures(layout, grid, protected, w, h, structures)
+        _place_structures(layout, grid, rooms, protected, w, h, structures)
+    _place_trees(layout, grid, protected, w, h, flora)
+    _place_grass_and_mud(layout, grid, protected, w, h, flora)
+    _place_floor_features(layout, grid, protected, w, h, flora,
+                          fungal="mushroom_grove" in (structures or []))
 
 
 def _near(cy: int, cx: int, r: int, w: int, h: int) -> set[tuple[int, int]]:
@@ -652,72 +660,148 @@ def _near(cy: int, cx: int, r: int, w: int, h: int) -> set[tuple[int, int]]:
     }
 
 
-def _place_ponds(layout: LevelLayout, grid, protected: set, w: int, h: int,
-                  water_density: str = "small") -> None:
-    """Carve ambient ponds inside qualifying rooms (never in corridors).
+def _cave_pockets(grid, w: int, h: int, protected: set, max_pockets: int = 14) -> list[Room]:
+    """Find open caverns in a cave map and return them as Room boxes.
 
-    water_density controls the pool radius and deep-water extent:
-      - small  (default): 3x3, 1 deep center + 8 shallow ring
-      - medium          : 5x5, 3x3 deep center + shallow ring
-      - large           : 7x7, 3x3 deep center + 25-tile shallow ring
-    Larger densities require bigger rooms to fit the pool.
+    Lets the room-based scenery (ponds, biome pools, structures) work on cave floors,
+    which otherwise have no rooms at all. A box qualifies when >= 80 % of it is floor.
     """
-    if not layout.rooms:
-        return  # Cave maps have no rooms; corridors are irregular - skip ponds
+    # 2-D prefix sums of FLOOR cells for O(1) box counts.
+    s = [[0] * (w + 1) for _ in range(h + 1)]
+    for y in range(h):
+        run = 0
+        for x in range(w):
+            run += grid[y][x] == T.FLOOR
+            s[y + 1][x + 1] = s[y][x + 1] + run
 
-    if water_density not in ("small", "medium", "large"):
-        water_density = "small"
-    # Larger pools need bigger rooms - guard against cramped placements.
-    # The room's 2-cell-margin interior is what the pool must fit inside.
-    min_w, min_h = {"small": (7, 5), "medium": (9, 7), "large": (11, 9)}[water_density]
-
-    eligible = [
-        r for r in layout.rooms
-        if r.w >= min_w and r.h >= min_h and (r.cy, r.cx) not in protected
-    ]
-    if not eligible:
-        return
-
-    random.shuffle(eligible)
-    num_ponds = random.randint(0, min(2, len(eligible)))
-
-    for room in eligible[:num_ponds]:
-        # Inner area with 2-cell margin from room walls - pond stays fully interior
-        inner = {
-            (y, x)
-            for y in range(room.y + 2, room.y + room.h - 2)
-            for x in range(room.x + 2, room.x + room.w - 2)
-            if (y, x) not in protected and grid[y][x] == T.FLOOR
-        }
-        _carve_room_pond(grid, room.cy, room.cx, inner, water_density)
+    pockets: list[Room] = []
+    for bw, bh in ((13, 9), (11, 8), (9, 7), (7, 6)):
+        cands = []
+        for y in range(1, h - bh):
+            for x in range(1, w - bw):
+                f = s[y + bh][x + bw] - s[y][x + bw] - s[y + bh][x] + s[y][x]
+                if f >= 0.8 * bw * bh:
+                    cands.append((f, x, y))
+        random.shuffle(cands)
+        cands.sort(key=lambda c: -c[0])  # densest first, random among ties
+        for _, x, y in cands:
+            room = Room(x, y, bw, bh)
+            if (room.cy, room.cx) in protected or any(room.intersects(p) for p in pockets):
+                continue
+            pockets.append(room)
+            if len(pockets) >= max_pockets:
+                return pockets
+    return pockets
 
 
-# (outer_shallow_radius, inner_deep_radius)
-_POND_GEOMETRY: dict[str, tuple[float, float]] = {
-    "small": (1.5, 0.5),
-    "medium": (2.5, 1.5),
-    "large": (3.5, 1.5),
+def _carve_pool(grid, room: Room, protected: set, outer_r: float, inner_r: float,
+                rim: str, core: str | None = None) -> int:
+    """Carve an organic, roughly elliptical pool centred in *room*.
+
+    The pool keeps a 2-cell walkable ring inside the room so doors stay connected, and
+    shrinks to fit small rooms instead of being skipped. Only plain FLOOR is replaced.
+    *rim* fills the pool; *core* (if given) fills the middle out to *inner_r*.
+    Returns the number of cells changed; changed cells are added to *protected*.
+    """
+    ry = min(outer_r, room.h / 2 - 2)
+    rx = min(outer_r * 1.4, room.w / 2 - 2)   # stretch along the room's long side
+    if rx < 1.0 or ry < 1.0:
+        return 0
+    core_frac = inner_r / outer_r if core and inner_r and min(rx, ry) - inner_r >= 1.0 else 0.0
+    cy, cx = room.cy, room.cx
+    changed = 0
+    for y in range(room.y + 2, room.y + room.h - 2):
+        for x in range(room.x + 2, room.x + room.w - 2):
+            if (y, x) in protected or grid[y][x] != T.FLOOR:
+                continue
+            d = math.sqrt(((y - cy) / ry) ** 2 + ((x - cx) / rx) ** 2) * random.uniform(0.85, 1.15)
+            if d <= core_frac:
+                grid[y][x] = core
+            elif d <= 1.0:
+                grid[y][x] = rim
+            else:
+                continue
+            protected.add((y, x))
+            changed += 1
+    return changed
+
+
+# water_density -> ((min, max) ponds per floor, outer radius, deep-core radius)
+_POND_SPEC: dict[str, tuple[tuple[int, int], float, float]] = {
+    "none":   ((0, 0), 0.0, 0.0),
+    "small":  ((0, 2), 1.5, 0.5),
+    "medium": ((2, 4), 2.5, 1.5),
+    "large":  ((4, 7), 3.5, 1.5),
 }
 
 
-def _carve_room_pond(grid, cy: int, cx: int, inner: set, size: str = "small") -> None:
-    """Replace cells in *inner* near (cy, cx) with deep/shallow water.
+def _place_ponds(grid, rooms: list[Room], protected: set, water_density: str) -> None:
+    """Carve ambient ponds in rooms; how many and how big follows water_density."""
+    (lo, hi), outer_r, inner_r = _POND_SPEC.get(water_density, _POND_SPEC["small"])
+    eligible = [r for r in rooms if min(r.w, r.h) >= 6 and (r.cy, r.cx) not in protected]
+    if not eligible or hi == 0:
+        return
+    random.shuffle(eligible)
+    eligible.sort(key=lambda r: -(r.w * r.h) if water_density == "large" else 0)
+    want = random.randint(lo, hi)
+    for room in eligible:
+        if want <= 0:
+            break
+        if (room.cy, room.cx) in protected:   # another pool already claimed this room
+            continue
+        if _carve_pool(grid, room, protected, outer_r, inner_r, T.SHALLOW_WATER, T.DEEP_WATER):
+            want -= 1
 
-    size: 'small' (3x3, 1 deep) | 'medium' (5x5, 9 deep) | 'large' (7x7, 9 deep)
-    """
-    outer_r, inner_r = _POND_GEOMETRY.get(size, (1.5, 0.5))
-    for (ny, nx) in inner:
-        dy, dx = ny - cy, nx - cx
-        dist = math.sqrt(dy * dy + dx * dx)
-        if dist <= inner_r:
-            grid[ny][nx] = T.DEEP_WATER
-        elif dist <= outer_r:
-            grid[ny][nx] = T.SHALLOW_WATER
+
+# water_density -> ((min, max) puddles, (min, max) radius). Shallow water is walkable, so
+# puddles may cross corridors without ever cutting the floor in two.
+_PUDDLE_SPEC: dict[str, tuple[tuple[int, int], tuple[int, int]]] = {
+    "none":   ((0, 0), (0, 0)),
+    "small":  ((0, 0), (0, 0)),
+    "medium": ((2, 4), (1, 2)),
+    "large":  ((8, 14), (2, 3)),
+}
 
 
-def _place_trees(layout: LevelLayout, grid, protected: set, w: int, h: int) -> None:
+def _place_puddles(grid, protected: set, w: int, h: int, water_density: str) -> None:
+    """Splash organic blobs of shallow water over open floor (wet biomes only)."""
+    (lo, hi), (rlo, rhi) = _PUDDLE_SPEC.get(water_density, _PUDDLE_SPEC["small"])
+    count = random.randint(lo, hi)
+    if not count:
+        return
+    candidates = [(y, x) for y in range(1, h - 1) for x in range(1, w - 1)
+                  if grid[y][x] == T.FLOOR and (y, x) not in protected]
+    for _ in range(count):
+        if not candidates:
+            return
+        sy, sx = random.choice(candidates)
+        radius = random.randint(rlo, rhi)
+        for dy in range(-radius, radius + 1):
+            for dx in range(-radius, radius + 1):
+                ny, nx = sy + dy, sx + dx
+                if not (0 < ny < h - 1 and 0 < nx < w - 1):
+                    continue
+                if (ny, nx) in protected or grid[ny][nx] != T.FLOOR:
+                    continue
+                if math.sqrt(dy * dy + dx * dx) <= radius * random.uniform(0.6, 1.1):
+                    grid[ny][nx] = T.SHALLOW_WATER
+
+
+# flora -> (min, max) for each vegetation pass
+_TREE_COUNT = {"none": (0, 0), "sparse": (0, 4), "normal": (5, 15), "lush": (18, 32)}
+_GRASS_PATCHES = {"none": (0, 0), "sparse": (1, 2), "normal": (2, 5), "lush": (6, 10)}
+_GRASS_RADIUS = {"none": (0, 0), "sparse": (2, 3), "normal": (2, 4), "lush": (3, 5)}
+_SHRUB_COUNT = {"none": (0, 0), "sparse": (1, 3), "normal": (3, 8), "lush": (8, 14)}
+_MUSHROOM_COUNT = {"none": (0, 2), "sparse": (1, 3), "normal": (2, 5), "lush": (3, 7)}
+_RUBBLE_COUNT = {"none": (3, 6), "sparse": (2, 4), "normal": (1, 3), "lush": (1, 2)}
+
+
+def _place_trees(layout: LevelLayout, grid, protected: set, w: int, h: int,
+                 flora: str = "normal") -> None:
     """Scatter isolated trees in open floor areas (never in corridors, never adjacent)."""
-    num_trees = random.randint(5, 15)
+    num_trees = random.randint(*_TREE_COUNT.get(flora, _TREE_COUNT["normal"]))
+    if not num_trees:
+        return
     placed: set[tuple[int, int]] = set()
 
     candidates = [
@@ -752,9 +836,13 @@ def _place_trees(layout: LevelLayout, grid, protected: set, w: int, h: int) -> N
         placed.add((cy, cx))
 
 
-def _place_grass_and_mud(layout: LevelLayout, grid, protected: set, w: int, h: int) -> None:
+def _place_grass_and_mud(layout: LevelLayout, grid, protected: set, w: int, h: int,
+                         flora: str = "normal") -> None:
     """Paint organic blobs of grass or mud over floor cells."""
-    num_patches = random.randint(2, 5)
+    num_patches = random.randint(*_GRASS_PATCHES.get(flora, _GRASS_PATCHES["normal"]))
+    rlo, rhi = _GRASS_RADIUS.get(flora, _GRASS_RADIUS["normal"])
+    if not num_patches:
+        return
     candidates = [
         (y, x) for y in range(1, h - 1) for x in range(1, w - 1)
         if grid[y][x] == T.FLOOR and (y, x) not in protected
@@ -767,7 +855,7 @@ def _place_grass_and_mud(layout: LevelLayout, grid, protected: set, w: int, h: i
             break
         sy, sx = random.choice(candidates)
         variant = T.GRASS if random.random() < 0.70 else T.MUD
-        radius = random.randint(2, 4)
+        radius = random.randint(rlo, rhi)
         for dy in range(-radius, radius + 1):
             for dx in range(-radius, radius + 1):
                 ny, nx = sy + dy, sx + dx
@@ -780,50 +868,55 @@ def _place_grass_and_mud(layout: LevelLayout, grid, protected: set, w: int, h: i
         candidates = [(y, x) for (y, x) in candidates if grid[y][x] == T.FLOOR]
 
 
-def _place_floor_features(layout: LevelLayout, grid, protected: set, w: int, h: int) -> None:
-    """Scatter shrubs, mushrooms, and rubble on open floor/grass/mud cells."""
+def _place_floor_features(layout: LevelLayout, grid, protected: set, w: int, h: int,
+                          flora: str = "normal", fungal: bool = False) -> None:
+    """Scatter shrubs, mushrooms, and rubble on open floor/grass/mud cells.
+
+    fungal (biome asked for mushroom groves): mushrooms also sprout across the whole floor.
+    """
     spawnable = (T.FLOOR, T.GRASS, T.MUD)
     candidates = [
         (y, x) for y in range(1, h - 1) for x in range(1, w - 1)
         if grid[y][x] in spawnable and (y, x) not in protected
     ]
     random.shuffle(candidates)
-    taken: set[tuple[int, int]] = set()
+    taken: set[tuple[int, int]] = {(fy, fx) for fy, fx, _ in layout.scenery_features}
+
+    def open_neighbours(cy: int, cx: int) -> int:
+        return sum(
+            1 for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1))
+            if 0 <= cy + dy < h and 0 <= cx + dx < w
+            and grid[cy + dy][cx + dx] in spawnable
+        )
 
     # Shrubs - prefer cells with open neighbours
+    max_shrubs = random.randint(*_SHRUB_COUNT.get(flora, _SHRUB_COUNT["normal"]))
+    shrubs = 0
     for cy, cx in candidates:
-        if len([f for f in layout.scenery_features if f[2] == "shrub"]) >= random.randint(3, 8):
+        if shrubs >= max_shrubs:
             break
-        if (cy, cx) in taken:
-            continue
-        open_n = sum(
-            1 for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1))
-            if 0 <= cy + dy < h and 0 <= cx + dx < w
-            and grid[cy + dy][cx + dx] in spawnable
-        )
-        if open_n >= 3:
+        if (cy, cx) not in taken and open_neighbours(cy, cx) >= 3:
             layout.scenery_features.append((cy, cx, "shrub"))
             taken.add((cy, cx))
+            shrubs += 1
 
     # Mushrooms - prefer corners with few open neighbours
+    max_mushrooms = random.randint(*((12, 20) if fungal else
+                                     _MUSHROOM_COUNT.get(flora, _MUSHROOM_COUNT["normal"])))
+    max_open = 3 if fungal else 2
+    mushrooms = 0
     for cy, cx in candidates:
-        if len([f for f in layout.scenery_features if f[2] == "mushroom"]) >= random.randint(2, 5):
+        if mushrooms >= max_mushrooms:
             break
-        if (cy, cx) in taken:
-            continue
-        open_n = sum(
-            1 for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1))
-            if 0 <= cy + dy < h and 0 <= cx + dx < w
-            and grid[cy + dy][cx + dx] in spawnable
-        )
-        if open_n <= 2:
+        if (cy, cx) not in taken and open_neighbours(cy, cx) <= max_open:
             layout.scenery_features.append((cy, cx, "mushroom"))
             taken.add((cy, cx))
+            mushrooms += 1
 
-    # Rubble - rare, scattered anywhere
+    # Rubble - scattered anywhere; barren biomes get more of it
     remaining = [(y, x) for (y, x) in candidates if (y, x) not in taken]
     random.shuffle(remaining)
-    for cy, cx in remaining[:random.randint(1, 3)]:
+    for cy, cx in remaining[:random.randint(*_RUBBLE_COUNT.get(flora, _RUBBLE_COUNT["normal"]))]:
         layout.scenery_features.append((cy, cx, "rubble"))
 
 
@@ -888,12 +981,14 @@ def _place_mushroom_grove(layout: LevelLayout, grid, room: Room, protected: set,
             if 0 <= y + dy < h and 0 <= x + dx < w
             and grid[y + dy][x + dx] in spawnable
         )
-        if open_n <= 2 and random.random() < 0.65:
+        # Thick along the walls and in corners, scattered clumps through the middle.
+        if random.random() < (0.65 if open_n <= 3 else 0.20):
             layout.scenery_features.append((y, x, "mushroom"))
             placed += 1
-    if placed < 2:
-        for (y, x) in random.sample(inner, min(3, len(inner))):
+    if placed < 4:
+        for (y, x) in random.sample(inner, min(4, len(inner))):
             layout.scenery_features.append((y, x, "mushroom"))
+    protected.update(inner)   # keep later scenery passes from overwriting the grove
     return True
 
 
@@ -1063,87 +1158,66 @@ def _place_standing_stones(layout: LevelLayout, grid, room: Room, protected: set
     return True
 
 
-def _place_structures(layout: LevelLayout, grid, protected: set, w: int, h: int,
+def _place_structures(layout: LevelLayout, grid, rooms: list[Room], protected: set, w: int, h: int,
                       structures: list) -> None:
-    """Stamp LLM-requested structure blueprints into qualifying rooms."""
-    if not layout.rooms:
+    """Stamp biome-requested structure blueprints into qualifying rooms (or cave pockets).
+
+    Each requested structure is placed between 1 and its max_per_floor times, so a
+    biome built around one (e.g. a mushroom grotto) shows it more than once.
+    """
+    if not rooms:
         return
-    counts: dict[str, int] = {}
-    room_pool = list(layout.rooms)
+    room_pool = list(rooms)
     random.shuffle(room_pool)
-    for name in structures:
+    for name in dict.fromkeys(structures):   # de-dupe, keep order
         spec = STRUCTURE_CATALOG.get(name)
-        if spec is None or counts.get(name, 0) >= spec.max_per_floor:
+        if spec is None:
             continue
-        for room in room_pool:
+        want = random.randint(1, spec.max_per_floor)
+        for room in list(room_pool):
+            if want <= 0:
+                break
             if room.w < spec.min_room_w or room.h < spec.min_room_h:
                 continue
             if (room.cy, room.cx) in protected:
                 continue
             if spec.placer(layout, grid, room, protected, w, h):
                 protected.update(_near(room.cy, room.cx, 2, w, h))
-                counts[name] = counts.get(name, 0) + 1
                 room_pool.remove(room)
-                break
+                want -= 1
 
 
-_TERRAIN_FEATURE_MAP: dict[str, str] = {
-    "lava_pools": T.LAVA,
-    "chasms": T.CHASM,
-    "water_pools": T.SHALLOW_WATER,
-}
-
-_POOL_GEOMETRY: dict[str, tuple[float, float]] = {
-    # feat -> (outer_shallow_radius, inner_deep_radius)
-    "lava_pools": (1.5, 0.0),
-    "chasms": (1.5, 0.0),
-    "water_pools": (3.5, 1.5),
+# feat -> (rim terrain, core terrain or None, (min, max) pools per floor, outer r, core r)
+_FEATURE_SPEC: dict[str, tuple[str, str | None, tuple[int, int], float, float]] = {
+    "water_pools": (T.SHALLOW_WATER, T.DEEP_WATER, (2, 4), 3.5, 1.5),
+    "lava_pools":  (T.LAVA, None, (4, 7), 3.0, 0.0),
+    "chasms":      (T.CHASM, None, (3, 5), 3.0, 0.0),
 }
 
 
-def _apply_terrain_features(layout: LevelLayout, grid, protected: set, w: int, h: int,
-                             terrain_features: list) -> None:
-    """Place lava pools, chasms, or biome-scale water pools in qualifying rooms."""
-    if not layout.rooms:
-        return
+def _apply_terrain_features(grid, rooms: list[Room], protected: set, terrain_features: list) -> None:
+    """Place biome-scale water pools, lava pools or chasms across several rooms."""
     for feat in terrain_features:
-        terrain_type = _TERRAIN_FEATURE_MAP.get(feat)
-        if not terrain_type:
+        spec = _FEATURE_SPEC.get(feat)
+        if spec is None:
             continue
-        outer_r, inner_r = _POOL_GEOMETRY.get(feat, (1.5, 0.0))
-        candidates = [
-            r for r in layout.rooms
-            if r.w >= 7 and r.h >= 6 and (r.cy, r.cx) not in protected
-        ]
-        if not candidates:
-            continue
-        # Water pools need bigger rooms to fit a deeper pool
-        if feat == "water_pools":
-            wide = [r for r in candidates if r.w >= 10 and r.h >= 8]
-            if wide:
-                candidates = wide
-        room = random.choice(candidates)
-        cy, cx = room.cy, room.cx
-        inner = {
-            (y, x)
-            for y in range(room.y + 2, room.y + room.h - 2)
-            for x in range(room.x + 2, room.x + room.w - 2)
-            if (y, x) not in protected and grid[y][x] == T.FLOOR
-        }
-        for (ny, nx) in inner:
-            dist = math.sqrt((ny - cy) ** 2 + (nx - cx) ** 2)
-            if dist <= inner_r and inner_r > 0:
-                grid[ny][nx] = T.DEEP_WATER
-                protected.add((ny, nx))
-            elif dist <= outer_r:
-                grid[ny][nx] = terrain_type
-                protected.add((ny, nx))
+        rim, core, (lo, hi), outer_r, inner_r = spec
+        candidates = [r for r in rooms if min(r.w, r.h) >= 6 and (r.cy, r.cx) not in protected]
+        random.shuffle(candidates)
+        want = random.randint(lo, hi)
+        for room in candidates:
+            if want <= 0:
+                break
+            if (room.cy, room.cx) in protected:
+                continue
+            if _carve_pool(grid, room, protected, outer_r, inner_r, rim, core):
+                want -= 1
 
 
 # Populated after placement function definitions so forward-refs resolve correctly.
 STRUCTURE_CATALOG: dict[str, Structure] = {
     "shrine":          Structure("shrine",          5, 5, _place_shrine,          1),
-    "mushroom_grove":  Structure("mushroom_grove",  6, 5, _place_mushroom_grove,  2),
+    "mushroom_grove":  Structure("mushroom_grove",  6, 5, _place_mushroom_grove,  3),
     "overgrown_room":  Structure("overgrown_room",  5, 5, _place_overgrown_room,  2),
     "ruined_hall":     Structure("ruined_hall",     7, 5, _place_ruined_hall,     1),
     "frozen_pond":     Structure("frozen_pond",     7, 6, _place_frozen_pond,     1),

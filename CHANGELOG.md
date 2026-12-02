@@ -1,5 +1,23 @@
 # Changelog
 
+## 2/12/26 v2.8.1-alpha - "Living Biomes"
+
+**Monster spawns: on theme, gentler start**
+- Floor 1 no longer throws Alligators, Orc Priests or Crocodiles at a fresh character: monsters now fade out the further their threat (HP x damage, boosted for spells, breath, invisibility...) sits above what a character can handle at that depth. Floor 1 median threat drops ~3x and the worst case ~5x; floors 2-3 are smoothed too; the pacing barely touches floors 6-8
+- Fixed the Crocodile flood on floors 2-3 (it was the only strong-tier monster there, so every strong roll picked it)
+- Spawns follow the biome: ~60-75 % of monsters come from the biome's families (Flooded Catacombs -> water + undead, Burning Halls -> fire, Mushroom Grotto -> fungi + cave dwellers), with or without AI
+- AI-chosen `enemy_bias` monsters are boosted instead of forced, and can no longer skip the depth pacing
+- Two more monsters on every floor (8 on floor 1, rising to 15 on floor 8)
+
+**Biomes look like their names** (with and without AI)
+- Flooded / drowned / sunken floors are actually flooded: pond count and size now scale with water density, plus walkable puddles across the floor (~12 % of the floor is water, up from ~1.6 %)
+- Cave floors now get ponds, lava, chasms and structures (they previously got none: every scenery pass needed rooms). Open caverns stand in for rooms
+- Lava pools and chasms appear in 3-7 rooms instead of one tiny pool
+- New `flora` biome setting (none / sparse / normal / lush) controls trees, grass, shrubs and mushrooms, so Burning Halls and crypts are no longer full of trees; water density gains `none`
+- Mushroom Grotto (and any fungal AI theme) is full of mushrooms: 1-3 dense mushroom groves plus mushrooms sprouting across the floor (~45 per floor, up from ~6). Biome structures can now appear more than once per floor, and later scenery no longer paints over them
+- Hand-made biomes set layout, water, flora, structures and terrain explicitly (Mossy Caverns are caves with pools, Mushroom Grotto is a cave, etc.); added Overgrown Ruins and Shattered Depths
+- A shared keyword check keeps every theme consistent with its name and description - e.g. "Drowned Library" gets heavy water, "Crystal Caverns" uses the cave layout, "Infernal Forge" gets lava and no plants or water. AI themes are also asked for `flora` and `none` water
+
 ## 2/12/26 v2.8.0-alpha - "Alpha Polish"
 
 A full audit pass: crash fixes, broken mechanics made to work, balance breakers tuned, and

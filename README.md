@@ -5,7 +5,7 @@ Descend through eight floors of an ever-shifting dungeon, fight monsters that hu
 the map, collect the **three shards of the Broken Sigil** from the deep floors, and escape
 back to the surface alive.
 
-> **Status: alpha (v2.8.0-alpha).** The full game is playable from start to victory. Balance is
+> **Status: alpha (v2.8.1-alpha).** The full game is playable from start to victory. Balance is
 > still being tuned and some systems are rough. Bug reports and feedback are welcome via
 > [GitHub issues](https://github.com/mime-r/Dungeon.py/issues).
 
@@ -23,7 +23,13 @@ You need Python 3.10+ and a real terminal at least 100 columns wide. Windows pla
 double-click a launcher in the `Run` folder. See [INSTRUCTIONS.md](INSTRUCTIONS.md) for
 details, launchers, building an `.exe`, and the optional AI setup.
 
-## What's new in v2.8.0-alpha
+## What's new in v2.8.1-alpha
+
+- **Biomes look like their names**: flooded floors are flooded, burning halls have lava and no trees, mushroom grottos are full of mushrooms, and caves now get scenery too - with or without AI
+- **Monsters match the biome**: most spawns come from the floor's theme (water and undead in Flooded Catacombs, fire creatures in Burning Halls, fungi in a Mushroom Grotto)
+- **Gentler start**: floor 1 no longer throws Alligators or Crocodiles at a fresh character; difficulty now ramps up with depth (and two more monsters per floor)
+
+## v2.8.0-alpha
 
 A full polish pass to get the game ready for alpha players:
 

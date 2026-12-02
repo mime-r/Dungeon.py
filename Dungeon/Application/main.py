@@ -7,6 +7,7 @@ import time
 import operator
 import traceback
 import random
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -29,7 +30,7 @@ from __version__ import __version__
 from .classes.people import DungeonTrader, DungeonHealer
 from .classes.skills import SkillSet, SkillState
 from .classes.enemies import DungeonEnemy, EnemyTexts
-from .classes.levelgen import generate_level, LevelLayout, Room
+from .classes.levelgen import generate_level, LevelLayout, Room, WATER_LEVELS, FLORA_LEVELS
 from .llm import LLMClient
 
 SAVE_FILE_NAME = "savegame.json"
@@ -271,6 +272,8 @@ def _save_theme(theme) -> dict | None:
         "structures": list(theme.structures),
         "terrain_features": list(theme.terrain_features),
         "water_density": getattr(theme, "water_density", "small"),
+        "flora": getattr(theme, "flora", "normal"),
+        "enemy_tags": list(getattr(theme, "enemy_tags", [])),
     }
 
 
@@ -289,6 +292,8 @@ def _load_theme(data: dict):
         structures=list(data.get("structures", [])),
         terrain_features=list(data.get("terrain_features", [])),
         water_density=data.get("water_density", "small"),
+        flora=data.get("flora", "normal"),
+        enemy_tags=list(data.get("enemy_tags", [])),
     )
 
 
@@ -679,7 +684,9 @@ class FloorTheme:
     ambient: str = ""
     structures: list = field(default_factory=list)        # 0-2 names from STRUCTURE_CATALOG
     terrain_features: list = field(default_factory=list)  # 0-2 from _VALID_TERRAIN_FEATURES
-    water_density: str = "small"  # small | medium | large - size of ambient ponds
+    water_density: str = "small"  # none | small | medium | large - ambient ponds + puddles
+    flora: str = "normal"         # none | sparse | normal | lush - trees, grass, shrubs
+    enemy_tags: list = field(default_factory=list)  # monster families from _MOB_HINTS (set by _reconcile_theme)
 
 _THEME_SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 _VALID_STRUCTURES = {
@@ -815,21 +822,241 @@ FLOOR_THEMES: dict[int, dict] = {
     },
 }
 
-# Pre-defined biomes used when the LLM is disabled. Each tuple:
-#   (name, description, water_density, structures, terrain_features)
-# Empty list for structures/terrain_features = none placed.
-_FALLBACK_BIOMES: list[tuple[str, str, str, list, list]] = [
-    ("Flooded Catacombs", "Ancient graves half-drowned in stagnant water.", "large", ["ruined_hall"], ["water_pools"]),
-    ("Drowned Crypt", "Black water fills these burial halls to the brim.", "large", ["ruined_hall"], ["water_pools"]),
-    ("Sunken Temple", "Flooded ruins of a long-forgotten shrine.", "large", ["shrine", "ruined_hall"], ["water_pools"]),
-    ("Sodden Sewers", "Moss-lined tunnels where water pools knee-deep.", "medium", [], ["water_pools"]),
-    ("Mossy Caverns", "Verdant grottoes dotted with shallow pools.", "medium", ["overgrown_room"], []),
-    ("Mushroom Grotto", "Strange fungi glow in the damp earthen corners.", "medium", ["mushroom_grove"], []),
-    ("Twisting Tunnels", "Cramped passages worn smooth by time.", "small", [], []),
-    ("Forgotten Vault", "Locked chambers stuffed with dust and cobwebs.", "small", [], []),
-    ("Burning Halls", "Charred chambers reeking of old fire.", "small", ["ruined_hall"], ["lava_pools"]),
-    ("Whispering Galleries", "Long echoing corridors lined with worn frescoes.", "small", ["standing_stones"], []),
+# Pre-defined biomes used when the LLM is disabled. Every scenery knob is set explicitly so
+# the generated floor matches the name; _reconcile_theme() still runs over them as a check.
+_FALLBACK_BIOMES: list[dict] = [
+    dict(name="Flooded Catacombs", description="Ancient graves half-drowned in stagnant water.",
+         layout_bias="rooms", water_density="large", flora="sparse",
+         structures=["ruined_hall"], terrain_features=["water_pools"]),
+    dict(name="Drowned Crypt", description="Black water fills these burial halls to the brim.",
+         layout_bias="bsp", water_density="large", flora="none",
+         structures=["ruined_hall"], terrain_features=["water_pools"]),
+    dict(name="Sunken Temple", description="Flooded ruins of a long-forgotten shrine.",
+         layout_bias="rooms", water_density="large", flora="sparse",
+         structures=["shrine", "ruined_hall"], terrain_features=["water_pools"]),
+    dict(name="Sodden Sewers", description="Moss-lined tunnels where water pools knee-deep.",
+         layout_bias="rooms", water_density="medium", flora="sparse",
+         structures=[], terrain_features=["water_pools"]),
+    dict(name="Mossy Caverns", description="Verdant grottoes dotted with shallow pools.",
+         layout_bias="cave", water_density="medium", flora="lush",
+         structures=["overgrown_room"], terrain_features=["water_pools"]),
+    dict(name="Mushroom Grotto", description="Strange fungi glow in the damp earthen corners.",
+         layout_bias="cave", water_density="small", flora="normal",
+         structures=["mushroom_grove"], terrain_features=[]),
+    dict(name="Twisting Tunnels", description="Cramped passages worn smooth by time.",
+         layout_bias="cave", water_density="small", flora="sparse",
+         structures=[], terrain_features=[]),
+    dict(name="Forgotten Vault", description="Locked chambers stuffed with dust and cobwebs.",
+         layout_bias="bsp", water_density="none", flora="none",
+         structures=[], terrain_features=[]),
+    dict(name="Burning Halls", description="Charred chambers reeking of old fire.",
+         layout_bias="rooms", water_density="none", flora="none",
+         structures=["ruined_hall"], terrain_features=["lava_pools"]),
+    dict(name="Whispering Galleries", description="Long echoing corridors lined with worn frescoes.",
+         layout_bias="rooms", water_density="small", flora="sparse",
+         structures=["standing_stones"], terrain_features=[]),
+    dict(name="Overgrown Ruins", description="Roots and creepers have swallowed these crumbling rooms.",
+         layout_bias="rooms", water_density="small", flora="lush",
+         structures=["overgrown_room", "ruined_hall"], terrain_features=[]),
+    dict(name="Shattered Depths", description="The floor here has split into bottomless chasms.",
+         layout_bias="cave", water_density="none", flora="none",
+         structures=[], terrain_features=["chasms"]),
 ]
+
+
+# Keyword rules that keep a biome's scenery consistent with its name and description.
+# Applied to LLM themes and fallback themes alike. Each rule: (regex, changes) where
+# changes may force the layout, raise/lower water and flora levels, and require
+# structures / terrain features.
+_THEME_RULES: list[tuple[re.Pattern, dict]] = [
+    (re.compile(r"\b(flood\w*|drown\w*|sunken|sunk|submerg\w*|deluge|lake\w*|tid(?:e|al)\w*|underwater)\b"),
+     dict(water_min="large", features=["water_pools"], mobs=["water"])),
+    (re.compile(r"\b(swamp\w*|marsh\w*|bog\w*|fens?|mire\w*|sewers?|sodden|soggy|waterlogged|pools?|puddl\w*|knee-deep)\b"),
+     dict(water_min="medium", features=["water_pools"], mobs=["water"])),
+    (re.compile(r"\b(lava|magma|molten|burn\w*|fire\w*|flam\w*|infern\w*|ash(?:en|es)?|charred|cinder\w*|ember\w*|"
+                r"scorch\w*|brimstone|volcan\w*|smoulder\w*|smolder\w*|blaz\w*)\b"),
+     dict(features=["lava_pools"], flora_max="none", water_max="none", dry=True, mobs=["fire"])),
+    (re.compile(r"\b(chasm\w*|abyss\w*|rift\w*|pits?|bottomless|crevasse\w*|fissure\w*|shattered|sinkhole\w*)\b"),
+     dict(features=["chasms"], mobs=["abyss"])),
+    (re.compile(r"\b(caves?|cavern\w*|grotto\w*|burrow\w*|warren\w*|mines?)\b"),
+     dict(layout="cave", mobs=["cave"])),
+    (re.compile(r"\b(overgrown|garden\w*|grove\w*|verdant|forest\w*|jungle\w*|roots?|vines?|creeper\w*|"
+                r"bloom\w*|thicket\w*|lush)\b"),
+     dict(flora_min="lush", mobs=["plant"])),
+    (re.compile(r"\b(moss\w*|fern\w*|lichen\w*)\b"),
+     dict(flora_min="normal")),
+    (re.compile(r"\b(overgrown|garden\w*|jungle\w*|thicket\w*)\b"),
+     dict(structures=["overgrown_room"])),
+    (re.compile(r"\b(mushroom\w*|fung\w*|spores?|mycel\w*|toadstool\w*)\b"),
+     dict(structures=["mushroom_grove"], mobs=["fungal"])),
+    (re.compile(r"\b(froz\w*|frost\w*|ice|icy|glaci\w*|snow\w*|rime|frigid)\b"),
+     dict(structures=["frozen_pond"], flora_max="sparse", mobs=["ice"])),
+    (re.compile(r"\b(temples?|shrines?|chapel\w*|sanctum\w*|altars?|cathedral\w*|sanctuar\w*)\b"),
+     dict(structures=["shrine"], mobs=["holy"])),
+    (re.compile(r"\b(standing stones?|stone circle\w*|monolith\w*|menhir\w*|henge\w*|megalith\w*)\b"),
+     dict(structures=["standing_stones"])),
+    (re.compile(r"\b(ruin\w*|crumbl\w*|collaps\w*|catacomb\w*)\b"),
+     dict(structures=["ruined_hall"], mobs=["undead"])),
+    (re.compile(r"\b(camps?|campsite\w*|outpost\w*|bandit\w*|encampment\w*)\b"),
+     dict(structures=["campsite"], mobs=["camp"])),
+    (re.compile(r"\b(poison\w*|toxic|venom\w*|blight\w*|fetid|rott\w*|putrid|plague\w*)\b"),
+     dict(structures=["poison_marsh"], mobs=["poison"])),
+    (re.compile(r"\b(crypts?|tombs?|catacomb\w*|vaults?|ossuar\w*|bone\w*|dust\w*|barren|desolat\w*|forge\w*)\b"),
+     dict(flora_max="sparse")),
+    (re.compile(r"\b(crypts?|tombs?|catacomb\w*|ossuar\w*|bone\w*|grave\w*|barrow\w*|necropol\w*|haunt\w*|cursed)\b"),
+     dict(mobs=["undead"])),
+    (re.compile(r"\b(hell\w*|demon\w*|infern\w*|abyssal|brimstone|pandemon\w*)\b"),
+     dict(mobs=["demon"])),
+]
+
+
+def _level_at_least(value: str, minimum: str, levels: tuple) -> str:
+    v = value if value in levels else levels[1]
+    return levels[max(levels.index(v), levels.index(minimum))]
+
+
+def _level_at_most(value: str, maximum: str, levels: tuple) -> str:
+    v = value if value in levels else levels[1]
+    return levels[min(levels.index(v), levels.index(maximum))]
+
+
+def _reconcile_theme(theme: "FloorTheme") -> "FloorTheme":
+    """Make a theme's scenery knobs agree with its name/description (in place).
+
+    "Flooded Catacombs" always gets lots of water, "Burning Halls" gets lava and no trees,
+    a "Cavern" uses the cave layout, etc. Explicit choices are only overridden where they
+    contradict the text; caps of 3 structures / 2 terrain features are kept, with
+    keyword-required entries taking priority.
+    """
+    text = f"{theme.name} {theme.description}".lower()
+    if theme.water_density not in WATER_LEVELS:
+        theme.water_density = "small"
+    if theme.flora not in FLORA_LEVELS:
+        theme.flora = "normal"
+    need_struct: list[str] = []
+    need_feat: list[str] = []
+    mobs: list[str] = []
+    wet = dry = False
+    layout = None
+    for pattern, rule in _THEME_RULES:
+        if not pattern.search(text):
+            continue
+        if "water_min" in rule:
+            wet = True
+            theme.water_density = _level_at_least(theme.water_density, rule["water_min"], WATER_LEVELS)
+        if rule.get("dry"):
+            dry = True
+        if "flora_min" in rule:
+            theme.flora = _level_at_least(theme.flora, rule["flora_min"], FLORA_LEVELS)
+        if "flora_max" in rule:
+            theme.flora = _level_at_most(theme.flora, rule["flora_max"], FLORA_LEVELS)
+        if "layout" in rule and layout is None:
+            layout = rule["layout"]
+        need_struct += [s for s in rule.get("structures", []) if s not in need_struct]
+        need_feat += [f for f in rule.get("features", []) if f not in need_feat]
+        mobs += [m for m in rule.get("mobs", []) if m not in mobs]
+    # Fire with no water words: dry it out. Fire *and* water (e.g. "steaming lava lake") keeps both.
+    if dry and not wet:
+        theme.water_density = "none"
+        need_feat = [f for f in need_feat if f != "water_pools"]
+        theme.terrain_features = [f for f in theme.terrain_features if f != "water_pools"]
+    if layout:
+        theme.layout_bias = layout
+    theme.structures = (need_struct + [s for s in theme.structures if s not in need_struct])[:3]
+    theme.terrain_features = (need_feat + [f for f in theme.terrain_features if f not in need_feat])[:2]
+    # A theme that asks for water pools should never come out bone dry.
+    if "water_pools" in theme.terrain_features:
+        theme.water_density = _level_at_least(theme.water_density, "medium", WATER_LEVELS)
+    if dry and not wet:
+        mobs = [m for m in mobs if m != "water"]
+    if theme.layout_bias == "cave" and "cave" not in mobs:
+        mobs.append("cave")
+    theme.enemy_tags = mobs
+    return theme
+
+
+# --- Biome-aware, difficulty-smoothed monster picking ----------------------
+#
+# Monster families a biome can call for (via _THEME_RULES "mobs"). A monster belongs to a
+# family if it has one of the traits, one of the holiness values, or a name containing one
+# of the name fragments.
+_MOB_HINTS: dict[str, dict] = {
+    "water":  dict(traits=["amphibious", "swims"],
+                   names=["frog", "cane toad", "snake", "serpent", "eel", "crab", "fish", "jelly", "leech",
+                          "naga", "turtle", "croc", "alligator", "moccasin", "merfolk", "siren",
+                          "kraken", "octopus", "squid", "shark", "salt"]),
+    "fire":   dict(names=["fire", "flame", "hell", "ember", "magma", "lava", "salamander", "efreet",
+                          "ash", "burn", "brimstone", "smoke", "sun", "crimson", "obsidian"]),
+    "demon":  dict(holiness=["demonic"], names=["imp", "demon", "fiend", "hell"]),
+    "fungal": dict(traits=["spore_cloud"],
+                   names=["mushroom", "shroom", "fung", "cap", "spore", "toadstool", "myco", "oklob"]),
+    "undead": dict(holiness=["undead"],
+                   names=["skeleton", "zombie", "ghoul", "wraith", "ghost", "mummy", "lich", "bone",
+                          "spectral", "phantom", "wight", "revenant", "necro", "curse", "death"]),
+    "holy":   dict(holiness=["holy"], names=["angel", "priest", "paladin", "holy", "saint", "cherub"]),
+    "plant":  dict(names=["plant", "bush", "shrub", "vine", "nettle", "flower", "tree", "bee", "wasp",
+                          "hornet", "butterfly", "moth", "spider", "beetle", "ant", "sapling"]),
+    "cave":   dict(names=["bat", "spider", "worm", "rat", "crawler", "beetle", "mole", "troll", "ogre",
+                          "kobold", "goblin", "centipede", "slug", "snail", "ooze", "roach", "boulder"]),
+    "ice":    dict(names=["ice", "frost", "snow", "white", "cold", "rime", "yeti", "polar", "freez",
+                          "cerulean", "glass"]),
+    "abyss":  dict(traits=["flies"], names=["eye", "horror", "tentacle", "void", "star", "shadow", "wisp"]),
+    "camp":   dict(names=["orc", "goblin", "kobold", "gnoll", "bandit", "brigand", "hobgoblin", "warg",
+                          "hound", "jackal"]),
+    "poison": dict(names=["snake", "adder", "mamba", "spider", "scorpion", "toad", "ooze", "blob",
+                          "slime", "plague", "rot", "leech", "mosquito", "wasp", "hornet", "acid"]),
+}
+
+# How much nastier than raw HP x damage a special ability makes a monster.
+_THREAT_MULT = {"spells": 1.4, "breath_weapon": 1.5, "invisible": 1.25, "explodes_on_death": 1.1,
+                "constricts": 1.15, "splits_on_death": 1.2, "regen": 1.15}
+
+# Threat a fresh character can comfortably handle at each depth. Monsters above it get
+# rarer the further above they are, and are never picked past 2.5x. Only bites on the
+# early floors: deep floors' caps sit above almost everything that can spawn there.
+_DEPTH_SOFT_THREAT = {1: 20, 2: 45, 3: 90, 4: 220, 5: 450, 6: 700, 7: 1000, 8: 1400}
+
+_threat_cache: dict[str, float] = {}
+
+
+def _enemy_threat(d) -> float:
+    """Rough danger score for a monster: avg HP x avg damage x ability multipliers."""
+    cached = _threat_cache.get(d.name)
+    if cached is not None:
+        return cached
+    lo, hi = getattr(d, "health_range", (1, 1))
+    a_lo, a_hi = getattr(d, "attack_range", (0, 0))
+    t = ((lo + hi) / 2) * (getattr(d, "attack_base", 1) + (a_lo + a_hi) / 2)
+    for key, mult in _THREAT_MULT.items():
+        if getattr(d, key, None):
+            t *= mult
+    _threat_cache[d.name] = t
+    return t
+
+
+def _difficulty_weight(threat: float, depth: int) -> float:
+    soft = _DEPTH_SOFT_THREAT.get(depth, 900 * 1.5 ** max(0, depth - 8))
+    if threat <= soft:
+        return 1.0
+    if threat > 2.5 * soft:
+        return 0.0
+    return (soft / threat) ** 3
+
+
+def _enemy_in_families(d, families: list) -> bool:
+    name = d.name.lower()
+    holiness = getattr(d, "holiness", None)
+    for fam in families:
+        hint = _MOB_HINTS.get(fam)
+        if not hint:
+            continue
+        if any(getattr(d, t, None) for t in hint.get("traits", ())):
+            return True
+        if holiness and holiness in hint.get("holiness", ()):
+            return True
+        if any(frag in name for frag in hint.get("names", ())):
+            return True
+    return False
 
 # Brands the Scroll of Brand Weapon can apply. Mirrors the BRAND_TABLE keys
 # in classes/map.py so the two stay in sync.
@@ -1390,13 +1617,12 @@ class Dungeon:
         """
         pool = list(_FALLBACK_BIOMES)
         if depth >= 5 and random.random() < 0.4:
-            wet = [b for b in pool if b[2] in ("medium", "large")]
+            wet = [b for b in pool if b["water_density"] in ("medium", "large")]
             if wet:
                 pool = wet
-        name, desc, water, structures, terrain_features = random.choice(pool)
+        biome = random.choice(pool)
         return FloorTheme(
-            name=name, description=desc, water_density=water,
-            structures=structures, terrain_features=terrain_features,
+            **{k: (list(v) if isinstance(v, list) else v) for k, v in biome.items()}
         )
 
     def _new_level(self, depth: int) -> DungeonMap:
@@ -1404,6 +1630,7 @@ class Dungeon:
         theme = self._generate_floor_theme(depth)
         if theme is None:
             theme = self._fallback_theme(depth)
+        _reconcile_theme(theme)
         self._floor_themes[depth] = theme
         layout = generate_level(
             is_last=is_last,
@@ -1412,6 +1639,7 @@ class Dungeon:
             structures=theme.structures,
             terrain_features=theme.terrain_features,
             water_density=theme.water_density,
+            flora=theme.flora,
         )
         level = DungeonMap(game=self, layout=layout)
         self._populate(level, depth, is_last, theme=theme)
@@ -1441,8 +1669,12 @@ class Dungeon:
                 "structures (JSON array of 0-2 names chosen ONLY from: "
                 "shrine mushroom_grove overgrown_room ruined_hall frozen_pond campsite poison_marsh standing_stones), "
                 "terrain_features (JSON array of 0-2 names chosen ONLY from: lava_pools chasms water_pools), "
-                "water_density (exactly one of: small medium large - size of ambient water pools; use large for flooded/sunken/drowned themes, small for dry/normal themes). "
-                "Choose structures, terrain_features, and water_density that match the theme's name and description. "
+                "water_density (exactly one of: none small medium large - amount of ponds and puddles; "
+                "large for flooded/sunken/drowned themes, medium for swamps/sewers, none for fiery or dusty themes, small otherwise), "
+                "flora (exactly one of: none sparse normal lush - trees, grass and shrubs; "
+                "lush for overgrown/verdant themes, none for fiery, frozen, crypt or vault themes). "
+                "Choose layout_bias, structures, terrain_features, water_density and flora so the floor visibly matches "
+                "the theme's name and description (e.g. a cavern uses cave, a lava theme uses lava_pools). "
                 "No markdown fences, no explanation, no thinking - pure JSON only."
             )},
             {"role": "user", "content": (
@@ -1472,7 +1704,8 @@ class Dungeon:
         _valid_trap = {"dart", "poison", "teleport", "alarm", "any"}
         _valid_density = {"low", "normal", "high"}
         _valid_loot = {"potions", "scrolls", "weapons", "gold", "balanced"}
-        _valid_water = {"small", "medium", "large"}
+        _valid_water = set(WATER_LEVELS)
+        _valid_flora = set(FLORA_LEVELS)
         validated_structures = [
             s for s in (data.get("structures") or [])
             if isinstance(s, str) and s in _VALID_STRUCTURES
@@ -1494,53 +1727,62 @@ class Dungeon:
             structures=validated_structures,
             terrain_features=validated_terrain_features,
             water_density=data.get("water_density", "small") if data.get("water_density") in _valid_water else "small",
+            flora=data.get("flora", "normal") if data.get("flora") in _valid_flora else "normal",
         )
         if theme.name:
             self._theme_history.append(f"{theme.name}: {theme.description}")
         return theme
 
     def _pick_themed_enemy(self, depth: int, theme) -> object | None:
-        """Pick a mob loader for this floor using theme + tier mix.
+        """Pick a mob loader for this floor: on-theme, but paced to the depth.
 
-        Order of preference:
-        1. LLM `theme.enemy_bias` - explicit picks at full weight.
-        2. Per-floor `FLOOR_THEMES[depth].flavor` - 70 % of the time, the pick
-           comes from this curated list (filtered by the rolled tier).
-        3. Full depth pool - 30 % of the time, picks from any mob valid at this
-           depth, filtered by the rolled tier.
-
-        The tier is rolled from `tier_mix` (e.g. floor 1 = 70 % weak / 30 % mid,
-        floor 8 = 90 % strong / 10 % boss). Boss-tier is reserved for the
-        guardian floors and is never picked here.
+        Every candidate (valid at this depth, spawn_weight > 0, never boss tier) gets a
+        base weight = spawn_weight x tier share x difficulty weight:
+          * tier share   - FLOOR_THEMES[depth].tier_mix spread evenly over the mobs of
+                           that tier, so a tier's chance doesn't grow with its size.
+          * difficulty   - _difficulty_weight(): mobs far above what a character can
+                           handle at this depth fade out (floor 1 is mostly vermin).
+        Then the pool is chosen:
+          60 %  biome mobs  - the LLM's enemy_bias plus mobs from the biome's families
+                              (e.g. Flooded Catacombs -> water + undead)
+          25 %  floor mobs  - the curated FLOOR_THEMES[depth].flavor list
+          rest  any mob valid here
+        falling through to the next pool when one is empty. Theme picks can never
+        bypass the difficulty pacing.
         """
         floor_theme = FLOOR_THEMES.get(depth, FLOOR_THEMES[1])
-        # 1. LLM override.
-        if theme and theme.enemy_bias:
-            loader = self.db.enemy_db.random_biased(depth, theme.enemy_bias)
-            if loader:
-                return loader
-        # 2 & 3. Roll a tier, then pick from flavor or full pool.
         tier_mix = floor_theme["tier_mix"]
-        tiers = [t for t, w in tier_mix.items() if w > 0]
-        if not tiers:
+        pool = [l for l in self.db.enemy_db.all_for_depth(depth)
+                if l.data.tier != "boss" and tier_mix.get(l.data.tier, 0) > 0]
+        if not pool:
             return self.db.enemy_db.random_for_depth(depth)
-        weights = [tier_mix[t] for t in tiers]
-        chosen_tier = random.choices(tiers, weights=weights, k=1)[0]
-        depth_pool = self.db.enemy_db.all_for_depth(depth)
-        # Bosses and spawn_weight=0 mobs are skipped.
-        depth_pool = [l for l in depth_pool
-                      if l.data.tier == chosen_tier
-                      and getattr(l.data, "spawn_weight", 0) > 0]
-        if not depth_pool:
+        tier_counts: dict[str, int] = {}
+        for l in pool:
+            tier_counts[l.data.tier] = tier_counts.get(l.data.tier, 0) + 1
+        weights = {
+            id(l): (getattr(l.data, "spawn_weight", 1)
+                    * tier_mix[l.data.tier] / tier_counts[l.data.tier]
+                    * _difficulty_weight(_enemy_threat(l.data), depth))
+            for l in pool
+        }
+        pool = [l for l in pool if weights[id(l)] > 0]
+        if not pool:
             return self.db.enemy_db.random_for_depth(depth)
-        if random.random() < 0.7:
-            flavor = set(floor_theme["flavor"])
-            candidates = [l for l in depth_pool if l.data.name in flavor]
+
+        bias = set(theme.enemy_bias) if theme else set()
+        families = list(theme.enemy_tags) if theme else []
+        biome = [l for l in pool if l.data.name in bias or _enemy_in_families(l.data, families)]
+        flavor_names = set(floor_theme["flavor"])
+        flavor = [l for l in pool if l.data.name in flavor_names]
+
+        roll = random.random()
+        if roll < 0.60 and biome:
+            candidates = biome
+        elif roll < 0.85 and flavor:
+            candidates = flavor
         else:
-            candidates = depth_pool
-        if not candidates:
-            candidates = depth_pool
-        return random.choice(candidates)
+            candidates = pool
+        return random.choices(candidates, weights=[weights[id(l)] for l in candidates], k=1)[0]
 
     def _populate(self, level: DungeonMap, depth: int, is_last: bool, theme=None) -> None:
         pool = list(level.floor_cells)
