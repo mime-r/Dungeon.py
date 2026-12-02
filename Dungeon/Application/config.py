@@ -11,7 +11,6 @@ class StyleConfig:
     door: str = "#c08a3e"
     stairs: str = "bold #ffe066"
     player: str = "bold #70D2FF"
-    target: str = "bold #0DFF00"
 
     # --- items on the floor ---
     potions: str = "#ff6bf8"
@@ -73,6 +72,8 @@ class StyleConfig:
     slow: str = "#9aa0b0"
     confusion: str = "#C77DFF"
     petrify: str = "#9E9E9E"
+    earth: str = "#C2A878"
+    spellbook: str = "bold #C77DFF"
 
     # --- damage / magic schools (for cast impact messages) ---
     fire: str = "bold #FF6B3D"
@@ -148,6 +149,7 @@ class SymbolConfig:
     bag: str = "("
     orb: str = "0"
     shard: str = "*"
+    spellbook: str = "="     # distinct from scrolls (?) and doors (+)
     trap: str = "^"          # a revealed trap
     altar: str = "_"         # a temple altar
     burning: str = "#"       # burning terrain tile
@@ -214,6 +216,7 @@ class SymbolConfig:
         bag: "bag",
         orb: "orb",
         "*": "shard",
+        spellbook: "spellbook",
         trap: "trap",
         altar: "altar",
         chemist: "chemist",
@@ -257,7 +260,7 @@ class MapConfig:
 class DepthConfig:
     """Multi-floor descent settings."""
 
-    floors: int = 8                 # floor 1 = surface entrance, last floor holds the Orb
+    floors: int = 8                 # floor 1 = surface entrance, depths 6-8 hold the sigil shards
     sight_radius: int = 6           # how far the player sees (and wakes monsters)
 
 
@@ -266,7 +269,7 @@ class SpawnConfig:
 
     enemies_base: int = 6           # +enemies_per_depth * (depth-1)
     enemies_per_depth: int = 1
-    npcs_per_floor: int = 2         # traders / healers (none on the Orb floor)
+    npcs_per_floor: int = 2         # traders / healers (none on the deepest floor)
     floor_potions: int = 3
     floor_scrolls: int = 2
     gold_piles: int = 5

@@ -10,7 +10,9 @@ from .weapons import DungeonWeaponTexts
 from .enemies import DungeonEnemyLoader
 from .people import DungeonPeopleLoader
 
-DATA_DIR = Path(__file__).parent.parent.parent / "data"
+from ..utils import data_dir
+
+DATA_DIR = data_dir()
 
 
 class DungeonJSONDecoder:
@@ -20,7 +22,7 @@ class DungeonJSONDecoder:
         self.game = game
 
     def _load(self, file: Path) -> list[dict]:
-        with open(file, "r") as f:
+        with open(file, "r", encoding="utf-8") as f:
             return json.load(f)
 
     def _fetch_loaders(self, data_file: Path, loader_class) -> list:

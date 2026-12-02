@@ -44,9 +44,15 @@ class DungeonTimeData:
                 break
             if key == "?":
                 self.game.manual_screen()
+                self.reset()
                 self.game.render()
                 break
             if key == keys.ESC:
+                self.game.print("\n[warn]Quit without saving?[/warn]  y/any key", highlight=False)
+                if keys.read_key().lower() != "y":
+                    self.reset()
+                    self.game.render()
+                    break
                 self.game.over = True
                 self.game.log.info("game exited by player")
                 clear_screen()

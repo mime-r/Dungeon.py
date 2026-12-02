@@ -88,6 +88,7 @@
     "range": 2,
     "effect": "summon",
     "summon_type": "canine",
+    "max_active": 1,
     "duration": 81,
     "description": "Call a loyal canine companion to fight beside you.",
     "cast_text": "A ghostly hound pads out of the ether and falls in beside you."
@@ -131,7 +132,7 @@
     "damage": [6, 12],
     "damage_type": "fire",
     "radius": 1,
-    "description": "An explosive fireball that detonates in a 3x3 cross.",
+    "description": "An explosive fireball that bursts on the target and the tiles beside it.",
     "cast_text": "A roaring orb of flame detonates with a thunderous crack."
   },
   {

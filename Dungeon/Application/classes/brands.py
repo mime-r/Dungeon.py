@@ -22,10 +22,7 @@ def _mp_drain(player, amount: int) -> None:
     actual = min(player.mp, amount)
     if actual > 0:
         player.mp -= actual
-        player.game.message(
-            f"[arcane]{style_text(player.name or 'You', 'name')} feel{'s' if not player.name else ''} "
-            f"a stab of lost mana ({actual}).[/arcane]"
-        )
+        player.game.message(f"[arcane]You feel a stab of lost mana ({actual}).[/arcane]")
 
 
 # --- brand callbacks -------------------------------------------------------
@@ -51,6 +48,8 @@ def _chaos(player, enemy, game):
             drop=extra,
         )
     elif roll < 0.65:
+        if getattr(enemy, "tier", "") == "boss":
+            return  # guardians are anchored to their shard
         # Teleport enemy randomly
         ny, nx = game.map.random_walkable()
         if ny is not None and game.map.in_bounds(ny, nx) and game.map.matrix[ny][nx].walkable \
@@ -69,6 +68,8 @@ def _chaos(player, enemy, game):
 
 def _distortion(player, enemy, game):
     """DCSS distortion: random translocation effect (blink / banish)."""
+    if getattr(enemy, "tier", "") == "boss":
+        return  # guardians resist translocation
     roll = random.random()
     if roll < 0.30:
         # Banish: enemy removed from the floor entirely (rare)

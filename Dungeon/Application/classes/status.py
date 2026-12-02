@@ -102,14 +102,16 @@ class StatusSet:
                     if is_player:
                         game.message(f"[regen]You regenerate {healed} HP.[/regen]")
             elif name == "drain_max_hp":
-                # Vampires and similar reduce the actor's max HP.
-                if actor.max_health > 1:
-                    actor.max_health -= max(1, eff["potency"])
+                # Vampires and similar sap max HP once per bite; it returns when the effect ends.
+                if not eff.get("drained") and actor.max_health > 1:
+                    amt = min(max(1, eff["potency"]), actor.max_health - 1)
+                    actor.max_health -= amt
+                    eff["drained"] = amt
                     if actor.health > actor.max_health:
                         actor.health = actor.max_health
                     if is_player:
                         game.message(
-                            f"[fail]Your maximum life is drained! ({actor.max_health})[/fail]")
+                            f"[fail]Your maximum life is drained by {amt}! ({actor.max_health})[/fail]")
             elif name == "drain_mp":
                 if is_player and getattr(actor, "max_mp", 0) > 0:
                     actor.mp = max(0, actor.mp - max(1, eff["potency"]))
@@ -131,6 +133,8 @@ class StatusSet:
             eff["duration"] -= 1
             if eff["duration"] <= 0:
                 del self.effects[name]
+                if name == "drain_max_hp" and eff.get("drained"):
+                    actor.max_health += eff["drained"]
                 if is_player:
                     label = EFFECT_STYLE.get(name, (name.title(),))[0]
                     game.message(f"[flavor]Your {label} wears off.[/flavor]")

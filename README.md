@@ -1,141 +1,183 @@
 # Dungeon.py
 
-Welcome to the Dungeon: a turn-based roguelike inspired by **Dungeon Crawl Stone Soup**.
-Descend through eight floors of an ever-shifting dungeon, fight monsters that hunt you in
-real positions on the map, collect the **three shards of the Broken Sigil** from the deep
-floors, and escape back to the surface alive.
+Welcome to the Dungeon: a turn-based roguelike for the terminal, inspired by **Dungeon Crawl Stone Soup**.
+Descend through eight floors of an ever-shifting dungeon, fight monsters that hunt you across
+the map, collect the **three shards of the Broken Sigil** from the deep floors, and escape
+back to the surface alive.
+
+> **Status: alpha (v2.8.0-alpha).** The full game is playable from start to victory. Balance is
+> still being tuned and some systems are rough. Bug reports and feedback are welcome via
+> [GitHub issues](https://github.com/mime-r/Dungeon.py/issues).
 
 <p align="center"><img src="/resources/Dungeon.gif?raw=true"/></p>
 
-## What's new in v2.7.5
+## Quick start
 
-- **Autoexplore cancellation** - press any key during `o` to stop immediately (previously you had to wait for a halt condition)
+```bash
+pip install -r requirements.txt
+cd Dungeon
+python Dungeon.py
+```
 
-For prior release notes, see [CHANGELOG.md](CHANGELOG.md).
+You need Python 3.10+ and a real terminal at least 100 columns wide. Windows players can
+double-click a launcher in the `Run` folder. See [INSTRUCTIONS.md](INSTRUCTIONS.md) for
+details, launchers, building an `.exe`, and the optional AI setup.
+
+## What's new in v2.8.0-alpha
+
+A full polish pass to get the game ready for alpha players:
+
+- **Crash fixes**: resuming a save, enemy spell kills, vault loot, aimed Fireballs, chain explosions, and Linux `Esc` handling
+- **Monsters play fair, and play properly**: their area spells and breath now actually hit you (with line of sight), they open doors, never stack onto your tile, and their summons fight for them instead of for you
+- **Effects that did nothing now work**: Fear, Vulnerable, Blind, Corrosion, Petrify and constriction
+- **Every floor is guaranteed winnable**: stairs are never sealed behind secret doors, and every shard floor holds its shard
+- **Items**: using or equipping items costs a turn, menus page past 9 entries, save/load keeps your gear linked, and enchanting no longer changes every future copy of an item
+- **Balance**: early death explosions are capped, natural regeneration is faster, and resting can be interrupted
+- **Quality of life**: no AI prompt without a `.env`, "save & quit" never loses progress, and the in-game manual has been rewritten to match the game
+
+For the full list (and older releases), see [CHANGELOG.md](CHANGELOG.md).
+
+## How to play
+
+Your goal: **collect all three shards of the Broken Sigil**, one each on depths 6, 7 and 8,
+then **climb back out of depth 1**. Each shard is guarded by a boss: the Flame Guardian,
+the Stone Guardian and the Shadow Guardian. The exit only opens once you carry the complete
+sigil. Death is permanent: your save is erased when you fall.
+
+At the start you choose one of **12 classes**, each with its own starting kit, spells, skill
+aptitudes and health:
+
+| Melee & ranged | Casters |
+| --- | --- |
+| Fighter, Hunter, Wanderer, Shadowblade, Crusader, Acolyte | Pyrelord, Shaman, Frostbringer, Venomancer, Stormcaller, Arcanist |
+
+Killing monsters grants **XP and levels** (more HP and better attacks). Your skills improve as you use them.
+
+Items spawn with a natural enchantment that grows with depth. Early enchantments are wasted
+on weak bases, so save your Scrolls of Enchant Weapon/Armour for a +3 or better item and
+push it to the +9 cap. Scrolls of Brand Weapon ignore the depth tiers, so use them on your
+endgame weapon and hope for Speed or Vampiric.
+
+### Controls
+
+| Key | Action |
+| --- | --- |
+| arrow keys or `h` `j` `k` `l` | move; walk into a monster to attack it |
+| `y` `u` `b` `n` | diagonal movement (NW / NE / SW / SE); numpad Home/PgUp/End/PgDn also work |
+| `f` | fire a ranged weapon or throw (aim, then `f`/`enter`; `tab` cycles targets) |
+| `z` | cast a spell |
+| `o` | autoexplore (stops when a monster or new stairs appear, or on any key) |
+| `5` | rest until healed (stops on enemies, damage, or any key) |
+| `g` | pick up items and gold on your tile |
+| `i` / `d` | open your pack: use, equip, unequip, drop (`s` inside auto-sorts) |
+| `A` | armour overview |
+| `m` | skills screen (toggle training, set targets) |
+| `>` / `<` | take stairs down / up |
+| `G` | travel to the nearest known staircase |
+| `[` / `]` | pan the view to the known up / down stairs |
+| `X` | exclude the staircase under you from autoexplore |
+| `\` | auto-pickup settings |
+| `s` | search adjacent tiles for secret doors and traps |
+| `x` | examine mode (move the cursor over any tile for details) |
+| `.` or space | wait one turn |
+| `S` | save game (press `r` on the title screen to resume) |
+| `p` | pause |
+| `?` | in-game manual |
+| `esc` | quit (with an option to save first) |
+
+Using, equipping or dropping an item takes a turn, and so does a failed spell.
+
+### Map symbols
+
+| Glyph | Meaning | Glyph | Meaning |
+| --- | --- | --- | --- |
+| `@` | you | `+` / `'` | closed / open door |
+| `#` | wall | `>` / `<` | stairs down / up |
+| `$` | gold | `!` | potion |
+| `?` | scroll | `=` | spellbook |
+| `)` | weapon or staff | `[` | armour |
+| `/` | throwable | `*` | sigil shard |
+| `^` | revealed trap | `_` | altar (heals and blesses once) |
+| `~` / `≈` | shallow / deep water | `▒` / `░` | lava / chasm |
+| `♣` | tree | `%` `"` `:` | shrub, mushroom, rubble |
+
+Letters and other glyphs are monsters. Use `x` to examine one before you fight it.
 
 ## Features
 
 ### Gameplay
-- **Multi-floor descent** - 8 procedurally generated floors with up/down stairs
-- **3 shard win condition** - collect all three sigil shards from depths 6, 7, 8, then escape
-- **Boss fights** - Flame Guardian, Stone Guardian, Shadow Guardian guard each shard
-- **Character classes** - 12 classes (Fighter, Hunter, Acolyte, Wanderer, Frostbringer, Venomancer, Stormcaller, Arcanist, Shadowblade, Crusader, and more) each with unique starting kit, spells, and aptitudes
-- **Level & XP system** - kill monsters to gain XP, levels, more HP, and better attacks
-- **Ranged combat** - bows, crossbow, sling with an on-map aiming cursor
-- **Spellcasting** - 21 spells across 8 schools (Conjuration, Fire Magic, Ice Magic, Earth Magic, Poison Magic, Summoning, Translocation, Transmutation); staves boost matching schools
-- **Attack delay** - DCSS-style swing times (Daggers swing twice as fast as Battleaxes); weapon skill reduces delay toward a per-weapon minimum
-- **Status effects** - 18 effects: poison, regeneration, might, haste, slow, confusion, silence, see-invisible, vulnerability, inner flame, paralysis, blind, bleed, drain_max_hp, drain_mp, constricted, invisible, corrosion
-- **Traps** - hidden dart, poison, teleport, and alarm traps revealed by searching (`s`)
-- **Item identification** - potions and scrolls start unidentified; discover them by using
-- **Autoexplore** (`o`) - auto-walk until a monster appears
-- **Diagonal movement** - 8-direction player movement and monster pathfinding
+- **8 procedurally generated floors** with up and down stairs; every floor is checked to be fully connected
+- **Boss fights** for each of the three sigil shards
+- **Character classes**: 12 classes with distinct kits, spells and aptitudes
+- **Skills**: DCSS-style training by use, with manual or automatic modes and target levels
+- **Ranged combat**: bows, crossbows and slings, plus stackable throwing weapons, all aimed with an on-map cursor
+- **Spellcasting**: 21 spells across 8 schools (Conjuration, Fire, Ice, Earth, Poison, Summoning, Translocation, Transmutation); staves boost matching schools
+- **Attack delay**: DCSS-style swing times (daggers are fast, battleaxes slow); weapon skill shortens the delay
+- **Status effects**: poison, burning, bleeding, regeneration, might, haste, slow, confusion, fear, silence, vulnerability, blindness, corrosion, paralysis, petrification, constriction, invisibility, see-invisible, inner flame, and max-HP/MP drain
+- **Traps**: hidden dart, poison, teleport and alarm traps, revealed by searching (`s`)
+- **Item identification**: potions and scrolls start unidentified and are discovered by use
+- **Autoexplore** and **stair travel** to cut down on walking
 
 ### Monsters (531)
-- **Themed floors** - 8 curated biomes (Surface Lair, Early Dungeon, Winding Depths, Deep Halls, Lair of Drakes, Murk & Brine, Vaults of Hell, Pandemonium) shape the spawn mix
-- **8 new status effects** - paralysis (sea snake), blind (sun moth), bleed (warg), drain_max_hp (vampire), drain_mp (mummy), constricted (kraken), invisible (shadow), corrosion (yellow draconian)
-- **Spellcasting mobs** - 113 casters with weighted random spell selection, per-spell cooldowns, summon caps
-- **Breath weapons** - 90-degree cone, element-keyed style, 4-7 turn cooldown
-- **Death FX** - explode on death (bombardier beetle), spore cloud (deathcap), split (azure jelly), shriek (killer bee), ally buff (Pikel), demon spawn (Pandemonium Lord), minion spawn (Pikel Minion)
-- **Boss-tier guardians** - the 3 shard-guardians are reserved via spawn_weight=0; they only spawn via the boss-fight trigger
+- **Themed floors**: 8 curated biomes (Surface Lair, Early Dungeon, Winding Depths, Deep Halls, Lair of Drakes, Murk & Brine, Vaults of Hell, Pandemonium) shape the spawn mix
+- **Smart-ish AI**: monsters wake when they see you, chase you through doors, flee when afraid or badly hurt, and guard or hold position
+- **Spellcasters**: 113 casters with weighted spell choice, cooldowns and summon caps; their summons fade when the caster dies
+- **Breath weapons**: cone-shaped fire, frost, lightning, poison, steam and acid with cooldowns
+- **Death effects**: exploding beetles, spore clouds, splitting jellies, shrieking bees, rallying allies, and demon spawns
 
-### Items, Brands & Enchantment
-- **15 weapon brands** with per-floor tier availability (Venom/Protection early -> Flaming/Freezing/Electrocution mid -> Vampiric/Spectral/Heavy late -> Speed/Antimagic/Chaos endgame)
-- **7 armour egos** (Stealth, rF+, rC+, Will+, SInv, Archery, Parrying) - similar per-floor tier system
-- **Unified enchantment system** - weapons and armour spawn with +0 to +5 natural enchantment based on floor tier; +1 per scroll of enchant up to +9
-- **Scroll of Brand Weapon** applies a random brand to a chosen weapon (refuses magical staves and already-branded weapons)
-- **Sacred Scourge** - the holy flail that actually works: +50% damage vs undead, +25% vs demonic
-- **Holy Wrath brand** - +75% damage vs undead and demonic enemies
-- **Holiness tags** - Skeleton/Zombie/Wraith (undead), Imp/Demon (demonic); visible in the examine panel
-- **Spawn display** - weapons/armour with a brand or ego print their enchantment and effect in the message log when they spawn
+### Items, brands and enchantment
+- **56 weapons** (including 5 magic staves and a legendary blade), **28 armour pieces** across 6 slots, **5 throwables**, **7 potions**, **19 scrolls** and **9 spellbooks**
+- **15 weapon brands** that unlock with depth (Venom/Protection early, then Flaming/Freezing/Electrocution, then Vampiric/Spectral/Heavy, and finally Speed/Antimagic/Chaos)
+- **7 armour egos**: Stealth, rF+, rC+, Will+, See Invisible, Archery and Parrying
+- **Enchantment**: weapons and armour spawn at +0 to +5 depending on depth, and each scroll adds +1 up to +9 (shield enchantment adds SH)
+- **Holy weapons**: the Sacred Scourge and the Holy Wrath brand deal bonus damage to undead and demonic foes
 
-### 19 Scrolls (DCSS-style)
-- **Very Common:** Identification
+### Scrolls (19)
+- **Very common:** Identification
 - **Common:** Teleportation
 - **Uncommon:** Amnesia, Blinking, Butterflies, Enchant Armour, Enchant Weapon, Fear, Fog, Immolation, Noise, Revelation, Silence, Summoning, Vulnerability
 - **Rare:** Brand Weapon, Poison, Torment
-- **Very Rare:** Acquirement
-- All scrolls are unidentified until read; Scroll of Identification reveals an unknown item; reading a scroll consumes it (unless its target was impossible, in which case it's preserved)
+- **Very rare:** Acquirement
+- A scroll is used up when read, unless it had no valid target (or you cancelled Acquirement)
 
-### Dynamic World Generation
-- **Three level generators** - rooms-and-corridors, cellular automata caves, BSP layouts
-- **Variable map sizes** - floors average ~70x70 with scrolling player-centred view
-- **7 terrain types** with 3 floor features (shrubs, mushrooms, rubble)
-- **Biome themes** - each floor generates a unique AI-assisted setting (volcanic rift, fungal depths, sacred shrine, etc.) with hand-crafted fallback biomes when the LLM is disabled
-- **Secret doors** and **hidden vault rooms**
-- **Temples** - pillared chambers guarded by monsters but holding treasure
-- **Fog of war** - Scroll of Fog spreads a screen-blocking cloud
+### World generation
+- **Three level generators**: rooms and corridors, cellular-automata caves, and BSP layouts
+- **Scrolling maps** averaging about 70x70, viewed through a player-centred window
+- **Scenery**: water, lava, chasms, trees, grass, mud, shrubs, mushrooms and rubble
+- **Secret vaults** holding treasure (and, on depths 6-8, the shards)
+- **Temples**: pillared halls with guardians, loot, and a healing altar
 
-### AI-Powered Features
-*All AI features are optional - the game runs perfectly without any configuration.*
+### NPCs
+- **5 NPC types**: the Chemist, Blacksmith, Fletcher and Merchant sell goods, and the Healer mends wounds for gold
+- Stock is randomised each game. Traders show true item names, and buying an item identifies it
+- Bump into an NPC to trade, or press `space` to swap places with them
 
-- **Biome theme generation** - each floor gets a unique AI-generated theme (volcanic rift, fungal depths, sacred shrine, etc.) that shapes enemy composition, loot, traps, terrain, and structure blueprints
-- **DM-style ambient hints** - atmospheric flavour text when your HP drops low or during quiet moments every ~30 turns
-- **Item lore** - one-sentence grim backstories generated when you pick up or identify an item
-- **NPC dialogue** - traders and healers greet you with unique, in-character voice lines
+### Optional AI features
+*All AI features are opt-in. Without a `.env` file, the game never contacts the network.*
 
-Configure via `.env` (see [INSTRUCTIONS.md](INSTRUCTIONS.md) for details).
+- **Biome themes**: each floor gets a generated setting that shapes enemies, loot, traps, terrain and structures. Hand-made themes are used when AI is off
+- **DM-style hints**: atmospheric flavour text when you're badly hurt and during quiet moments
+- **Item lore**: one-sentence backstories for items you pick up
+- **NPC dialogue**: traders and healers greet you in character
 
-### Inventory
-- **Equipped-first view** - equipped items are always shown as the first entries on every page
-- **Auto-sort** - press `s` in the pack screen to permanently sort by equipped -> type -> name -> enchantment
-- **Page-local sub-headers** - pages with both equipped and unequipped items show a `-- equipped --` / `-- pack --` divider
-- **Sub-headers** separate the equipped section from the rest of the pack for quick scanning
+Supports LM Studio (local), OpenAI, and OpenCode Zen. See [INSTRUCTIONS.md](INSTRUCTIONS.md#llm-configuration-optional).
 
-### Save & Restore
-- **Save anytime** with `S` - preserves full game state: player, inventory, equipment, all floors, enemies, NPCs, floor themes, brand/ego/enchant/holiness/silence/fog state
-- **Resume** on next launch by pressing `R` at the splash screen
-- Game state persists to `savegame.json` (v3 format; v1 and v2 saves gracefully rejected)
-- **v3 per-instance state** - enemy cooldowns, breath cooldown, and shriek tracker round-trip with the save
+### Save and restore
+- **Save anytime** with `S`, and resume from the title screen with `r`
+- Saves keep the full game state: every visited floor, monsters (including cooldowns and summons), NPC stock, identification, status effects, skills and spells
+- The save is written to `savegame.json` in the game folder and **deleted when the run ends** (death or victory)
+- Finished runs are recorded in a local Hall of Champions (`leaderboard.json`)
 
-### NPCs & Items
-- **4 NPC types** - Chemist, Blacksmith, Merchant, Healer with unique shops
-- **50+ weapons**, 5 staves, potions, scrolls, spellbooks, gold
-- **Hidden wares** - NPCs have a base stock plus randomised extra items
+## Known issues and alpha caveats
 
-## How to play
-
-Your goal: **collect all three shards of the Broken Sigil** - one on each of depths 6, 7,
-and 8 - then **climb back to the surface**. Each shard is guarded by a boss. The exit only
-unlocks once you carry the complete sigil. Monsters get tougher the deeper you go.
-
-At the start you choose a **class** from 12 options (Fighter, Hunter, Acolyte, Wanderer, Frostbringer, Venomancer, Stormcaller, Arcanist, Shadowblade, Crusader, and more), each with
-its own starting kit, spells, skills and health. Killing monsters grants **XP and levels** (more HP and
-better attacks).
-
-Items spawn with a natural enchantment level that scales with depth. Use Scrolls of Enchant
-Weapon/Armour strategically - early enchantments are wasted on weak bases; hoard them
-until you find a +3 or better base, then burn them all to hit the +9 cap. Scrolls of Brand
-Weapon ignore the tier system (use them on your endgame weapon to roll for Speed or
-Vampiric).
-
-| Key | Action |
-| --- | --- |
-| arrow keys or `h` `j` `k` `l` | move - walk into a monster to attack it |
-| `y` `u` `b` `n` | diagonal movement (north-west / north-east / south-west / south-east) |
-| `f` | fire a ranged weapon (aim, then `f`/`enter`; `tab` cycles targets) |
-| `o` | autoexplore the floor (stops when a monster appears) |
-| `g` | pick up items on your tile (choose which, or take all) |
-| `i` / `d` | use / equip / unequip / drink / read / drop items from your pack |
-| `>` / `<` | take stairs down / up |
-| `s` | search adjacent tiles for secret doors and traps (also: auto-sort the pack) |
-| `x` | examine mode (cursor over a tile to read full details) |
-| `S` | save game (`R` to restore on next launch) |
-| `.` or space | wait one turn |
-| `p` | pause / `?` | help / `esc` | quit |
-| `g` (splash) | open the project on GitHub in your browser |
-
-The dungeon is full of doors (`+`), gold (`$`), potions (`!`), scrolls (`?`), weapons
-(`)`), hidden vault rooms, **traps** (`^`), and traders - Chemists, Blacksmiths, Merchants
-and Healers - who can outfit you for the journey down. Potions and scrolls start
-**unidentified** until you use them; some potions grant status effects (Might, Speed,
-Regeneration, Curing) and some monsters poison or slow you. Weapons can be branded with
-elemental effects (Flaming, Freezing, Electrocution) and armour can spawn with ego
-properties (rF+, Stealth, SInv). Combat resolves in the message log as you bump into foes;
-keep an eye on your HP bar and the status line.
+- Traders sell but don't buy, so there is no selling yet
+- The Air Magic skill exists but no spell uses it yet (lightning spells are Conjuration)
+- Balance past depth 5 has had the least testing, so the guardians may be too easy or too hard depending on your class
+- AI-generated text depends on your model and can be slow on local hardware
 
 ## Instructions
 
-Download and run instructions can be found [here](INSTRUCTIONS.md).
+Download, run, build and AI setup instructions are in [INSTRUCTIONS.md](INSTRUCTIONS.md).
 
 ## Changelog
 

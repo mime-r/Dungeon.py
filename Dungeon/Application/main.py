@@ -7,7 +7,6 @@ import time
 import operator
 import traceback
 import random
-import types
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -16,13 +15,12 @@ from rich.panel import Panel
 
 from . import input as keys
 from .config import config
-from .utils import style_text, clear_screen
+from .utils import style_text, clear_screen, app_root
 from .classes.map import DungeonMap, DungeonPlayer, DIRS
 from .classes.menus import DungeonMenu
 from .classes.items import (
     DungeonShard, DungeonPotion, DungeonScroll, DungeonThrowable,
     DungeonArmour, DungeonSpellBook, DungeonWeapon,
-    DungeonSpell,
 )
 from .classes.database import DungeonDatabase
 from .classes.misc import DungeonTimeData
@@ -31,14 +29,27 @@ from __version__ import __version__
 from .classes.people import DungeonTrader, DungeonHealer
 from .classes.skills import SkillSet, SkillState
 from .classes.enemies import DungeonEnemy, EnemyTexts
-from .classes.levelgen import generate_level, LevelLayout, Room, STRUCTURE_CATALOG
+from .classes.levelgen import generate_level, LevelLayout, Room
 from .llm import LLMClient
 
 SAVE_FILE_NAME = "savegame.json"
-SAVE_FILE = Path(__file__).resolve().parent.parent.parent / SAVE_FILE_NAME
+SAVE_FILE = app_root() / SAVE_FILE_NAME
+LEADERBOARD_FILE = app_root() / "leaderboard.json"
 SAVE_VERSION = 3  # v3: per-instance cooldowns/breath_cd/shrieked fields
 
 print("Loading...")
+
+
+class ReturnToTitle(Exception):
+    """Raised during character creation to abandon the run and go back to the title."""
+
+
+def delete_save() -> None:
+    try:
+        if SAVE_FILE.exists():
+            SAVE_FILE.unlink()
+    except OSError:
+        pass
 
 
 def _read_save_state() -> dict | None:
@@ -168,6 +179,7 @@ def _load_item(data: dict, game):
         item = game.db.item_db.search_item(name=name, type=DungeonArmour)
         item = copy.copy(item) if item else None
         if item is not None:
+            item.resistances = dict(getattr(item, "resistances", {}) or {})
             item.ego = data.get("ego")
             item.enchant = int(data.get("enchant", 0))
             if data.get("cost") is not None:
@@ -190,7 +202,8 @@ def _load_item(data: dict, game):
 
 
 def _save_status(status) -> dict:
-    return {name: {"duration": eff["duration"], "potency": eff["potency"]}
+    return {name: {"duration": eff["duration"], "potency": eff["potency"],
+                   **({"drained": eff["drained"]} if eff.get("drained") else {})}
             for name, eff in status.effects.items()}
 
 
@@ -198,6 +211,8 @@ def _load_status(data: dict):
     status = StatusSet()
     for name, eff in data.items():
         status.effects[name] = {"duration": int(eff["duration"]), "potency": int(eff["potency"])}
+        if eff.get("drained"):
+            status.effects[name]["drained"] = int(eff["drained"])
     return status
 
 
@@ -255,6 +270,7 @@ def _save_theme(theme) -> dict | None:
         "ambient": theme.ambient,
         "structures": list(theme.structures),
         "terrain_features": list(theme.terrain_features),
+        "water_density": getattr(theme, "water_density", "small"),
     }
 
 
@@ -272,6 +288,7 @@ def _load_theme(data: dict):
         ambient=data.get("ambient", ""),
         structures=list(data.get("structures", [])),
         terrain_features=list(data.get("terrain_features", [])),
+        water_density=data.get("water_density", "small"),
     )
 
 
@@ -288,7 +305,13 @@ def _save_player(player) -> dict:
         "inventory": [_save_item(item) for item in player.inventory],
         "max_inventory": player.max_inventory,
         "equipped": _save_item(player.equipped),
+        # Inventory indices let load re-link worn gear to the very same objects.
+        "equipped_index": next((i for i, it in enumerate(player.inventory) if it is player.equipped), None),
         "armour": {slot: _save_item(item) for slot, item in player.armour.items()},
+        "armour_index": {
+            slot: next((i for i, it in enumerate(player.inventory) if it is item), None)
+            for slot, item in player.armour.items() if item is not None
+        },
         "location": _coord_to_list(player.location),
         "level": player.level,
         "status": _save_status(player.status),
@@ -322,12 +345,21 @@ def _load_player(data: dict, game) -> DungeonPlayer:
     )
     player.name = data.get("name")
     player.background = data.get("background")
+    player.level = int(data.get("level", 1))
+    player.xp = int(data.get("xp", 0))
     player.xp_next = int(data.get("xp_next", config.progression.xp_for(player.level)))
     player.shards = set(data.get("shards", []))
-    player.inventory = [_load_item(item_proto, game) for item_proto in data.get("inventory", []) if _load_item(item_proto, game) is not None]
-    player.armour = {slot: _load_item(item_proto, game) for slot, item_proto in data.get("armour", {}).items()}
+    raw_inventory = [_load_item(item_proto, game) for item_proto in data.get("inventory", [])]
+    player.inventory = [it for it in raw_inventory if it is not None]
+    armour_index = data.get("armour_index", {}) or {}
+    player.armour = {slot: None for slot in player.armour}
+    for slot, item_proto in data.get("armour", {}).items():
+        idx = armour_index.get(slot)
+        if idx is not None and 0 <= idx < len(raw_inventory) and raw_inventory[idx] is not None:
+            player.armour[slot] = raw_inventory[idx]
+        else:
+            player.armour[slot] = _load_item(item_proto, game)
     player.location = tuple(data.get("location", (0, 0)))
-    player.level = int(data.get("level", 1))
     player.status = _load_status(data.get("status", {}))
     player.energy = int(data.get("energy", TURN))
     player.speed = int(data.get("speed", 10))
@@ -359,8 +391,11 @@ def _load_player(data: dict, game) -> DungeonPlayer:
     if player.skills:
         player.skills.recent_actions = list(data.get("skills", {}).get("recent_actions", []))
     player.equipped = None
-    if equipped is not None:
-        # Reuse the matching object from inventory if possible.
+    eq_idx = data.get("equipped_index")
+    if eq_idx is not None and 0 <= eq_idx < len(raw_inventory) and raw_inventory[eq_idx] is not None:
+        player.equipped = raw_inventory[eq_idx]
+    elif equipped is not None:
+        # Older saves: reuse the matching object from inventory if possible.
         for inv_item in player.inventory:
             if inv_item is not None and inv_item.name == equipped.name and type(inv_item) is type(equipped):
                 player.equipped = inv_item
@@ -388,7 +423,7 @@ def _load_cell(data: dict, cell):
     cell.trap_hidden = bool(data.get("trap_hidden", True))
     cell.feature = data.get("feature")
     cell.gold = int(data.get("gold", 0))
-    cell.items = [_load_item(item_proto, cell.game) for item_proto in data.get("items", []) if _load_item(item_proto, cell.game) is not None]
+    cell.items = [it for it in (_load_item(p, cell.game) for p in data.get("items", [])) if it is not None]
 
 
 def _save_entity(entity) -> dict:
@@ -440,6 +475,9 @@ def _save_entity(entity) -> dict:
         "breath_cd": int(getattr(entity, "_breath_cd", 0)),
         # Phase 2: one-shot shriek tracker.
         "shrieked": bool(getattr(entity, "_shrieked", False)),
+        "summon_timer": int(getattr(entity, "summon_timer", 0)),
+        "summon_spell": getattr(entity, "_summon_spell_name", None),
+        "symbol": getattr(entity, "symbol", "?"),
     }
     # Holiness (added with the Sacred Scourge / holy_wrath system).
     holiness = getattr(entity, "holiness", "natural")
@@ -465,7 +503,7 @@ def _load_entity(data: dict, game):
         trader.symbol = data.get("symbol", trader.symbol)
         trader.style = data.get("style", trader.style)
         trader.location = _list_to_coord(data.get("location")) or (0, 0)
-        trader.stuff = [_load_item(item_proto, game) for item_proto in data.get("stuff", []) if _load_item(item_proto, game) is not None]
+        trader.stuff = [it for it in (_load_item(p, game) for p in data.get("stuff", [])) if it is not None]
         return trader
     if kind == "healer":
         healer = DungeonHealer(
@@ -524,10 +562,17 @@ def _load_entity(data: dict, game):
     # Phase 2: shriek tracker.
     if "shrieked" in data and hasattr(entity, "_shrieked"):
         entity._shrieked = bool(data["shrieked"])
+    if data.get("summon_timer"):
+        entity.summon_timer = int(data["summon_timer"])
+    if not loader and data.get("symbol"):
+        entity.symbol = data["symbol"]
     if kind == "summon":
         entity.is_enemy = False
         entity.is_summon = True
         entity.despawn_timer = int(data.get("despawn_timer", 0))
+        if data.get("summon_spell"):
+            entity._summon_spell_name = data["summon_spell"]
+
     if data.get("is_spectral"):
         entity.is_spectral = True
     if data.get("is_butterfly"):
@@ -559,6 +604,7 @@ def _save_level(level: DungeonMap) -> dict:
         # Floor effects added with the scroll system.
         "silence_aura": int(getattr(level, "silence_aura", 0)),
         "fog_cells": [[c[0], c[1], int(t)] for c, t in getattr(level, "fog_cells", {}).items()],
+        "burning_cells": [[c[0], c[1], int(t)] for c, t in getattr(level, "burning_cells", {}).items()],
     }
 
 
@@ -599,14 +645,18 @@ def _load_level(data: dict, game) -> DungeonMap:
         (int(c[0]), int(c[1])): int(c[2])
         for c in data.get("fog_cells", []) if len(c) >= 3
     }
+    level.burning_cells = {
+        (int(c[0]), int(c[1])): int(c[2])
+        for c in data.get("burning_cells", []) if len(c) >= 3
+    }
     return level
 
 
 # Weapons seeded into vault treasure, by how deep you are.
 _VAULT_WEAPONS = [
     "Short Sword", "Scimitar", "Mace", "Falchion",
-    "Demon trident", "Battleaxe", "Eudemon blade", "War Axe",
-    "Triple sword", "Bardiche", "Giant spiked club", "Triple crossbow",
+    "Demon Trident", "Battleaxe", "Eudemon Blade", "War Axe",
+    "Triple Sword", "Bardiche", "Giant Spiked Club", "Triple Crossbow",
 ]
 
 # Shard floors: depth -> (shard name, guardian name)
@@ -632,10 +682,6 @@ class FloorTheme:
     water_density: str = "small"  # small | medium | large - size of ambient ponds
 
 _THEME_SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
-_VALID_BIAS_ENEMIES = [
-    "Giant Rat", "Bat", "Kobold", "Goblin", "Orc", "Skeleton", "Zombie",
-    "Giant Spider", "Kobold Slinger", "Ogre", "Wraith", "Troll",
-]
 _VALID_STRUCTURES = {
     "shrine", "mushroom_grove", "overgrown_room", "ruined_hall",
     "frozen_pond", "campsite", "poison_marsh", "standing_stones",
@@ -851,7 +897,7 @@ class Dungeon:
 
         self.db = DungeonDatabase(game=self)
         self._init_identification()
-        self.leaderboard = TinyDB("leaderboard.json")
+        self.leaderboard = TinyDB(LEADERBOARD_FILE)
         self.leaderboardQuery = Query()
 
         self.player = DungeonPlayer(
@@ -895,6 +941,9 @@ class Dungeon:
     # --- pre-game setup ------------------------------------------------
     def _ai_toggle_prompt(self) -> None:
         """Show AI toggle prompt before character creation."""
+        if not getattr(self.llm, "configured", True):
+            self.llm.enabled = False  # no .env: AI is simply off, no nag screen
+            return
         clear_screen()
         self.print("[menu_header]AI Features[/menu_header]\n", highlight=False)
         if self.llm.enabled:
@@ -939,6 +988,7 @@ class Dungeon:
             "time_elapsed": getattr(self.time, "elapsed", 0.0),
             "auto_pickup_types": list(self.auto_pickup_types),
             "godmode": self.godmode,
+            "session_id": self.session_id,
             "llm_enabled": self.llm.enabled,
             "floor_themes": {str(depth): _save_theme(theme) for depth, theme in self._floor_themes.items() if theme is not None},
             "theme_history": list(self._theme_history),
@@ -948,7 +998,8 @@ class Dungeon:
             "levels": {str(depth): _save_level(level) for depth, level in self.levels.items()},
         }
 
-    def save_game(self) -> None:
+    def save_game(self) -> bool:
+        """Prompt and write the save file. Returns True only if the game was saved."""
         clear_screen()
         shard_count = len(self.player.shards)
         self.print(Panel(
@@ -966,24 +1017,29 @@ class Dungeon:
         confirm = keys.read_key()
         if confirm != "y":
             self.render()
-            return
+            return False
+        saved = False
         try:
             SAVE_FILE.parent.mkdir(parents=True, exist_ok=True)
             with open(SAVE_FILE, "w", encoding="utf-8") as handle:
                 json.dump(self._serialize_state(), handle, indent=2)
             self.log.info(f"saved game to {SAVE_FILE}")
             self.message(f"[success]Game saved to {SAVE_FILE_NAME}.[/success]")
+            saved = True
         except Exception as exc:
             self.log.info(f"failed to save game: {exc}")
             self.message("[warn]Unable to save the game.[/warn]")
         self.render()
+        return saved
 
     def _load_state(self, data: dict) -> None:
         self.depth = int(data.get("depth", 1))
         self.moves = int(data.get("moves", 0))
         self.auto_pickup_types = set(data.get("auto_pickup_types", list(self.auto_pickup_types)))
         self.godmode = bool(data.get("godmode", self.godmode))
-        self.llm.enabled = bool(data.get("llm_enabled", self.llm.enabled))
+        self.session_id = data.get("session_id") or random.getrandbits(64)
+        # Only keep AI on if it was on when saved AND the provider is reachable now.
+        self.llm.enabled = self.llm.enabled and bool(data.get("llm_enabled", True))
         self._theme_history = list(data.get("theme_history", []))
         self._floor_themes = {
             int(depth): _load_theme(theme_data)
@@ -1011,6 +1067,9 @@ class Dungeon:
         self.map = self.levels.get(self.depth) or next(iter(self.levels.values()), None)
 
         self.player = _load_player(data.get("player", {}), self)
+        for level in self.levels.values():
+            for s in level.summon:
+                s._summoned_by = self.player
         if self.map is not None:
             self.map.update_fov()
 
@@ -1044,7 +1103,7 @@ class Dungeon:
             if key == keys.ESC:
                 self.print("\n[flavor]Exit to title?[/flavor]  y/any key ", highlight=False)
                 if keys.read_key().lower() == "y":
-                    return
+                    raise ReturnToTitle()
                 continue
             if key == "<" or key == "[":
                 if page > 0:
@@ -1066,7 +1125,7 @@ class Dungeon:
                 if k2.isdigit():
                     n = int(k2)
                     idx = start + n - 1
-                    if 0 <= idx < len(backgrounds) and n <= len(chunk):
+                    if 1 <= n <= len(chunk):
                         self._inspect_background(backgrounds[idx])
 
     def _inspect_background(self, bg: dict) -> None:
@@ -1116,7 +1175,7 @@ class Dungeon:
         p.health = p.max_health
         # Magic stats
         p.intelligence = bg.get("intelligence", 8)
-        p.max_mp = bg.get("max_mp", 5)
+        p.max_mp = bg.get("max_mp", 0)
         p.mp = p.max_mp
         from .classes.skills import SkillSet
         skills_data = self.db.skills_data
@@ -1129,7 +1188,10 @@ class Dungeon:
         )
         p.skills.manual_mode = False
         weapon = self.db.item_db.search_item(name=bg["start_weapon"])
+        if weapon is not None and weapon.name == "Fists":
+            weapon = None  # unarmed classes keep the shared Fists, not a pack item
         if weapon:
+            weapon = copy.copy(weapon)
             p.inventory.append(weapon)
             p.equipped = weapon
             self.identify(weapon, announce=False)
@@ -1137,12 +1199,15 @@ class Dungeon:
         if armour_name:
             armour = self.db.item_db.search_item(name=armour_name, type=DungeonArmour)
             if armour:
+                armour = copy.copy(armour)
+                armour.resistances = dict(getattr(armour, "resistances", {}) or {})
                 p.inventory.append(armour)
                 p.armour[armour.slot] = armour
                 self.identify(armour, announce=False)
         for name in bg.get("start_items", []):
             item = self.db.item_db.search_item(name=name)
             if item:
+                item = copy.copy(item)
                 p.inventory.append(item)
                 self.identify(item, announce=False)  # starting kit is known
         # Memorise starting spells
@@ -1173,7 +1238,11 @@ class Dungeon:
                     p.skills.skills[base].state = SkillState.ENABLED
             # Magic skills for classes with positive aptitudes
             for skill_name, apt in aptitudes.items():
-                if apt >= 0 and skill_name in p.skills.skills:
+                if apt > 0 and skill_name in p.skills.skills:
+                    p.skills.skills[skill_name].state = SkillState.ENABLED
+            # ...and anything the class starts trained in.
+            for skill_name in bg.get("start_skills", {}):
+                if skill_name in p.skills.skills:
                     p.skills.skills[skill_name].state = SkillState.ENABLED
 
     # --- messaging ------------------------------------------------------
@@ -1496,7 +1565,7 @@ class Dungeon:
                 level.enemies.append(enemy)
 
         # NPCs spawn inside open rooms (never in 1-wide corridors, so they can't wall you
-        # in), and none appear on the Orb floor.
+        # in), and none appear on the deepest floor.
         if not is_last:
             floor_set = set(level.floor_cells)
             room_pool = [
@@ -1537,7 +1606,7 @@ class Dungeon:
             weights = [s.weight for s in scrolls]
             self._scatter(level, random.choices(scrolls, weights=weights, k=1)[0])
         for _ in range(wpn_n):
-            weapon = copy.copy(random.choice(self.db.item_db.weapons[1:]))
+            weapon = copy.copy(random.choice(self._loot_weapons()))
             from .classes.item_egos import maybe_brand_weapon
             maybe_brand_weapon(weapon, depth, vault_bonus=0)
             self._scatter(level, weapon)
@@ -1575,7 +1644,7 @@ class Dungeon:
                     and abs(y - suy) + abs(x - sux) > 4:
                 cell.trap = random.choice(trap_pool)
 
-        # Vault treasure (or the Orb chamber on the last floor), then any temple.
+        # Vault treasure (the sigil shard + guardian on depths 6-8), then any temple.
         self._fill_vault(level, depth, is_last)
         self._fill_temple(level, depth)
 
@@ -1590,6 +1659,12 @@ class Dungeon:
         y, x = random.choice(level.floor_cells)
         return level.matrix[y][x]
 
+    _UNIQUE_WEAPONS = ("Fists", "Sword of Zot")
+
+    def _loot_weapons(self) -> list:
+        """Weapons eligible as random loot (no bare fists, no unique artefacts)."""
+        return [w for w in self.db.item_db.weapons if w.name not in self._UNIQUE_WEAPONS]
+
     def _depth_potion(self, depth: int):
         roll = random.randint(0, 9) + depth
         name = "Strong Healing Potion" if roll > 9 else "Medium Healing Potion" if roll > 4 else "Weak Healing Potion"
@@ -1597,6 +1672,8 @@ class Dungeon:
 
     def _fill_vault(self, level, depth: int, is_last: bool) -> None:
         if not level.vault_cells:
+            if depth in _SHARD_FLOORS:
+                self._place_shard_fallback(level, depth)
             return
         cells = list(level.vault_cells)
         random.shuffle(cells)
@@ -1617,7 +1694,9 @@ class Dungeon:
                 level.enemies.append(boss)
             if is_last and cells:  # legendary blade still rewards reaching the deepest floor
                 bsy, bsx = cells.pop()
-                level.matrix[bsy][bsx].items.append(self.db.item_db.search_item(name="Sword of Zot"))
+                zot = self.db.item_db.search_item(name="Sword of Zot")
+                if zot is not None:
+                    level.matrix[bsy][bsx].items.append(copy.copy(zot))
         else:
             wy, wx = cells.pop()
             weapon_name = _VAULT_WEAPONS[min(depth - 1, len(_VAULT_WEAPONS) - 1)]
@@ -1625,17 +1704,41 @@ class Dungeon:
             if weapon is not None:
                 weapon = copy.copy(weapon)
                 maybe_brand_weapon(weapon, depth, vault_bonus=VAULT_BONUS)
-            level.matrix[wy][wx].items.append(weapon)
             if weapon is not None:
+                level.matrix[wy][wx].items.append(weapon)
                 note = self._announce_item_spawn(weapon, depth, vault=True)
                 if note:
-                    self.message(f"[arcane]Vault:[/arcane] {note}")
+                    self.message(note)
             if cells:
                 gy, gx = cells.pop()
                 level.matrix[gy][gx].gold += random.randint(15, 30 + depth * 5)
             if cells:
                 py, px = cells.pop()
                 level.matrix[py][px].items.append(self.db.item_db.search_item(name="Strong Healing Potion"))
+
+    def _place_shard_fallback(self, level, depth: int) -> None:
+        """No vault on a shard floor: put the shard + guardian on the floor cell
+        farthest from the up stairs, so the run is always winnable."""
+        shard_name, guardian_name = _SHARD_FLOORS[depth]
+        if not level.floor_cells:
+            return
+        uy, ux = level.stairs_up or level.floor_cells[0]
+        candidates = [c for c in level.floor_cells
+                      if c != level.stairs_down and level.matrix[c[0]][c[1]].occupant is None]
+        if not candidates:
+            return
+        sy, sx = max(candidates, key=lambda c: abs(c[0] - uy) + abs(c[1] - ux))
+        level.matrix[sy][sx].items.append(DungeonShard(shard_name))
+        loader = self.db.enemy_db.search_enemy(name=guardian_name)
+        if loader:
+            near = [c for c in candidates if c != (sy, sx)
+                    and max(abs(c[0] - sy), abs(c[1] - sx)) <= 2]
+            if near:
+                gy, gx = random.choice(near)
+                boss = loader.load()
+                boss.awake = True
+                level.place_occupant(boss, gy, gx)
+                level.enemies.append(boss)
 
     def _announce_item_spawn(self, item, depth: int, vault: bool = False) -> str:
         """Compose a one-line announcement for a freshly spawned item.
@@ -1647,8 +1750,7 @@ class Dungeon:
         note = announce_spawn(item)
         if not note:
             return ""
-        depth_label = f"depth {depth}" if depth > 1 else "the surface"
-        prefix = "[action]Vault:[/action] " if vault else f"[flavor]{depth_label}:[/flavor] "
+        prefix = "[arcane]Vault:[/arcane] " if vault else f"[flavor]Depth {depth}:[/flavor] "
         return prefix + note
 
     def _fill_temple(self, level, depth: int) -> None:
@@ -1668,7 +1770,9 @@ class Dungeon:
         if cells:  # a strong weapon as the prize
             wy, wx = cells.pop()
             weapon_name = _VAULT_WEAPONS[min(depth, len(_VAULT_WEAPONS) - 1)]
-            level.matrix[wy][wx].items.append(self.db.item_db.search_item(name=weapon_name))
+            weapon = self.db.item_db.search_item(name=weapon_name)
+            if weapon is not None:
+                level.matrix[wy][wx].items.append(copy.copy(weapon))
         if cells:
             gy, gx = cells.pop()
             level.matrix[gy][gx].gold += random.randint(20, 40 + depth * 5)
@@ -1694,6 +1798,16 @@ class Dungeon:
             self.player.location = self.map.stairs_down
         else:
             self.player.location = self.map.stairs_up
+        # Never arrive on top of a monster that wandered onto the stairs.
+        ay, ax = self.player.location
+        squatter = self.map.matrix[ay][ax].occupant
+        if squatter is not None:
+            for dy, dx in DIR_DELTA.values():
+                ny, nx = ay + dy, ax + dx
+                if self.map.in_bounds(ny, nx) and self.map.matrix[ny][nx].walkable \
+                        and self.map.matrix[ny][nx].occupant is None:
+                    self.map.move_occupant(squatter, ny, nx)
+                    break
         # Show the floor's theme on first entry so the player knows what biome
         # they're in (LLM-generated name + FLOOR_THEMES fallback).
         if is_new:
@@ -1702,7 +1816,7 @@ class Dungeon:
             desc = (theme.description if theme and theme.description
                     else FLOOR_THEMES.get(depth, {}).get("description", ""))
             if label:
-                self.message(f"[flavor]Depth {depth} \u2014 {label}.[/flavor]")
+                self.message(f"[flavor]Depth {depth} - {label}.[/flavor]")
             if desc:
                 self.message(f"[flavor]{desc}[/flavor]")
         self.player.energy = TURN  # ready to act immediately on arrival
@@ -1712,7 +1826,7 @@ class Dungeon:
         else:
             self.message(f"[stairs]You climb to Depth {depth}.[/stairs]")
         theme = self._floor_themes.get(depth)
-        if theme and theme.name:
+        if theme and theme.name and not is_new:
             self.message(f"[flavor]{theme.name}[/flavor]")
         if theme and theme.ambient:
             self.message(f"[flavor]{theme.ambient}[/flavor]")
@@ -1743,24 +1857,32 @@ class Dungeon:
 
     def _tick_burning_terrain(self) -> None:
         expired = []
-        for (y, x), remaining in self.map.burning_cells.items():
+        for (y, x), remaining in list(self.map.burning_cells.items()):
+            if self.over:
+                return
             cell = self.map.matrix[y][x]
-            if cell.occupant:
+            if (y, x) == self.player.location and not self.godmode:
+                dmg = self.player.apply_resistance("fire", max(1, random.randint(1, 3)))
+                self.player.health -= dmg
+                self.message(f"[burn]You are scorched by burning terrain! ({dmg} damage)[/burn]", drop=dmg)
+                if self.player.health <= 0:
+                    self.game_over("dead")
+                    return
+            occ = cell.occupant
+            if occ is not None and hasattr(occ, "health") and occ.health > 0:
                 dmg = max(1, random.randint(1, 3))
-                if cell.occupant is self.player:
-                    dmg = self.player.apply_resistance("fire", dmg)
-                cell.occupant.health -= dmg
-                if cell.occupant is self.player:
-                    self.message(f"[burn]You are scorched by burning terrain! ({dmg} damage)[/burn]")
-                else:
-                    self.message(f"[burn]{style_text(cell.occupant.name, 'enemy')} is scorched by flames![/burn]", drop=dmg)
-                    if cell.occupant.health <= 0:
-                        self.on_enemy_death(cell.occupant)
+                occ.health -= dmg
+                self.message(f"[burn]{style_text(occ.name, 'enemy')} is scorched by flames![/burn]", drop=dmg)
+                if occ.health <= 0:
+                    if getattr(occ, "is_summon", False):
+                        self.on_summon_death(occ)
+                    else:
+                        self.on_enemy_death(occ)
             self.map.burning_cells[(y, x)] = remaining - 1
             if remaining - 1 <= 0:
                 expired.append((y, x))
         for y, x in expired:
-            del self.map.burning_cells[(y, x)]
+            self.map.burning_cells.pop((y, x), None)
             if self.map.matrix[y][x].feature == "burning":
                 self.map.matrix[y][x].feature = None
 
@@ -1779,7 +1901,9 @@ class Dungeon:
                 if not self.map.in_bounds(ny, nx):
                     continue
                 cell = self.map.matrix[ny][nx]
-                if cell.occupant is self.player:
+                if (ny, nx) == self.player.location:
+                    if self.godmode:
+                        continue
                     dmg = max(1, random.randint(3, 6) + self.depth)
                     dmg = self.player.apply_resistance("fire", dmg)
                     self.player.health -= dmg
@@ -1813,11 +1937,19 @@ class Dungeon:
             self.game_over("dead")
             return
         if p.health < p.max_health:
-            p.regen_counter += max(1, p.max_health // 25)
-            if p.regen_counter >= 100:
-                p.health = min(p.max_health, p.health + 1)
+            p.regen_counter += 5 + p.max_health // 5
+            while p.regen_counter >= 100 and p.health < p.max_health:
+                p.health += 1
                 p.regen_counter -= 100
-        for e in self.map.enemies:
+        for e in list(self.map.enemies):
+            if e.health <= 0:  # safety net: anything left at 0 HP dies properly
+                self.on_enemy_death(e)
+                continue
+            if getattr(e, "summon_timer", 0) > 0:
+                e.summon_timer -= 1
+                if e.summon_timer <= 0:
+                    self.dissolve_enemy_summon(e)
+                    continue
             e.energy += e.effective_speed()
         for e in list(self.map.enemies):
             if e.health > 0:
@@ -1870,7 +2002,24 @@ class Dungeon:
             self.message("[warn]You spot a hidden trap nearby![/warn]")
         self.map.update_fov()
 
+    def dissolve_enemy_summon(self, enemy) -> None:
+        """Remove a monster-summoned creature without XP, loot or death effects."""
+        if enemy in self.map.enemies:
+            self.map.enemies.remove(enemy)
+        self.map.remove_occupant(enemy)
+        enemy.health = 0
+        if (enemy.y, enemy.x) in self.map.visible:
+            self.message(f"[flavor]The {style_text(enemy.name, 'enemy')} fades away.[/flavor]")
+
     def on_enemy_death(self, enemy) -> None:
+        if enemy not in self.map.enemies or getattr(enemy, "_dead", False):
+            return  # already handled (e.g. killed twice in one chain reaction)
+        enemy._dead = True
+        if enemy.health > 0:
+            enemy.health = 0
+        # Remove first so chain reactions (explosions, splits) see a free tile.
+        self.map.remove_occupant(enemy)
+        self.map.enemies.remove(enemy)
         # Scroll of Immolation: a dying enemy with inner_flame detonates for fire damage.
         if enemy.status.has("inner_flame"):
             self._detonate_inner_flame(enemy)
@@ -1879,17 +2028,14 @@ class Dungeon:
             die = getattr(enemy, "_die_extra", None)
             if callable(die):
                 enemy._die_extra()
-        except Exception:
-            pass
+        except Exception as exc:
+            self.log.info(f"death effect failed for {enemy.name}: {exc}")
         self.player.gain_xp(enemy.xp_drop)
         if self.player.skills:
             leveled = self.player.skills.distribute(enemy.xp_drop)
             for name in leveled:
                 level = self.player.skills.get(name).level
                 self.message(f"[level]Your {name} skill is now {level:.1f}![/level]")
-        self.map.remove_occupant(enemy)
-        if enemy in self.map.enemies:
-            self.map.enemies.remove(enemy)
         ey, ex = enemy.location
         self.map.matrix[ey][ex].gold += enemy.coin_drop
         self.message(enemy.texts.death)
@@ -1915,6 +2061,19 @@ class Dungeon:
             # Pick closest visible enemy
             target = min(targets, key=lambda t: max(abs(t.y - s.y), abs(t.x - s.x)))
             dist = max(abs(s.y - target.y), abs(s.x - target.x))
+            if dist == 1 and getattr(s, "is_butterfly", False):
+                # Butterflies don't bite: they buffet foes back, away from the player.
+                dy = (target.y > self.player.y) - (target.y < self.player.y)
+                dx = (target.x > self.player.x) - (target.x < self.player.x)
+                ny, nx = target.y + dy, target.x + dx
+                if (dy or dx) and target.tier != "boss" and self.map.in_bounds(ny, nx) \
+                        and target.passable_for(self.map.matrix[ny][nx]) \
+                        and self.map.matrix[ny][nx].occupant is None \
+                        and (ny, nx) != self.player.location:
+                    self.map.move_occupant(target, ny, nx)
+                    if random.random() < 0.3:
+                        self.message(f"[action]Butterflies buffet the {style_text(target.name, 'enemy')} back.[/action]")
+                return
             if dist == 1:
                 # Attack
                 hit = random.randint(1, 100) < s.accuracy
@@ -1949,15 +2108,15 @@ class Dungeon:
             if not self.map.in_bounds(ny, nx):
                 continue
             cell = self.map.matrix[ny][nx]
+            if (ny, nx) == self.player.location:
+                continue
+            if cell.terrain == config.terrain.DOOR_CLOSED:
+                cell.terrain = config.terrain.DOOR_OPEN  # summons can open doors
+                return
             if cell.terrain not in config.terrain.walkable:
                 continue
             occ = cell.occupant
             if occ and occ is not s:
-                if occ is self.player:
-                    self.message(f"[action]Swapped places with {style_text(s.name, 'item')}.[/action]")
-                    self.map.move_occupant(self.player, s.y, s.x)
-                    self.map.move_occupant(s, ny, nx)
-                    return
                 continue
             nd = max(abs(ny - ty), abs(nx - tx))
             if nd < best_d:
@@ -1974,15 +2133,11 @@ class Dungeon:
             if not self.map.in_bounds(ny, nx):
                 continue
             cell = self.map.matrix[ny][nx]
+            if (ny, nx) == self.player.location:
+                continue
             if cell.terrain not in config.terrain.walkable:
                 continue
-            occ = cell.occupant
-            if occ and occ is not s:
-                if occ is self.player:
-                    self.message(f"[action]Swapped places with {style_text(s.name, 'item')}.[/action]")
-                    self.map.move_occupant(self.player, s.y, s.x)
-                    self.map.move_occupant(s, ny, nx)
-                    return
+            if cell.occupant and cell.occupant is not s:
                 continue
             self.map.move_occupant(s, ny, nx)
             return
@@ -2001,8 +2156,6 @@ class Dungeon:
         """Open an NPC's menu. Returns True if a turn was spent (the player stepped past)."""
         result = None
         if isinstance(npc, DungeonTrader):
-            for item in npc.stuff:  # merchants' wares are displayed identified
-                self.identify(item, announce=False)
             result = self.menu.trader(npc)
         elif isinstance(npc, DungeonHealer):
             result = self.menu.healer(npc)
@@ -2021,7 +2174,7 @@ class Dungeon:
         return True
 
     def collect_item(self, item) -> bool:
-        """Move one item from the player's tile into the pack (or claim the Orb). True if taken."""
+        """Move one item from the player's tile into the pack (or claim a sigil shard). True if taken."""
         cell = self.player.cell
         if item not in cell.items:
             return False
@@ -2068,34 +2221,46 @@ class Dungeon:
 
     def pickup(self) -> bool:
         cell = self.player.cell
+        got_gold = False
+        if cell.gold > 0:
+            self.player.coins += cell.gold
+            self.message(f"You pick up {style_text(str(cell.gold) + ' gold', 'gold')}.")
+            cell.gold = 0
+            got_gold = True
         if not cell.items:
-            self.message("There is nothing here to pick up.")
-            return False
+            if not got_gold:
+                self.message("There is nothing here to pick up.")
+            return got_gold
         if len(cell.items) == 1:
             return self.collect_item(cell.items[0])
         return self.menu.pickup_menu(cell) > 0
 
-    def descend(self) -> None:
-        if self.player.cell.terrain == T.STAIRS_DOWN:
-            self.enter_level(self.depth + 1, mode="down")
-        else:
+    def descend(self) -> bool:
+        if self.player.cell.terrain != T.STAIRS_DOWN:
             self.message("There are no stairs down here.")
+            return False
+        if self.depth >= config.depth.floors:
+            self.message("[flavor]The stairs end in rubble. This is the deepest floor.[/flavor]")
+            return False
+        self.enter_level(self.depth + 1, mode="down")
+        return True
 
-    def ascend(self) -> None:
+    def ascend(self) -> bool:
         if self.player.cell.terrain != T.STAIRS_UP:
             self.message("There are no stairs up here.")
-            return
+            return False
         if self.depth == 1:
             if len(self.player.shards) == 3:
                 self.game_over("win")
-            else:
-                missing = 3 - len(self.player.shards)
-                self.message(
-                    f"[warn]You cannot leave - {missing} shard{'s' if missing > 1 else ''} "
-                    f"of the Broken Sigil still lie in the depths.[/warn]"
-                )
-        else:
-            self.enter_level(self.depth - 1, mode="up")
+                return True
+            missing = 3 - len(self.player.shards)
+            self.message(
+                f"[warn]You cannot leave - {missing} shard{'s' if missing > 1 else ''} "
+                f"of the Broken Sigil still lie in the depths.[/warn]"
+            )
+            return False
+        self.enter_level(self.depth - 1, mode="up")
+        return True
 
     def apply_potion(self, pot) -> None:
         p = self.player
@@ -2290,7 +2455,7 @@ class Dungeon:
             return True
         if effect == "brand_weapon":
             self.message(read)
-            weapon = self.menu.choose_enchantable_weapon(exclude=scroll)
+            weapon = self.menu.choose_enchantable_weapon(exclude=scroll, title="Brand which weapon?")
             if weapon is None:
                 self.message("[warn]You have no weapon to brand.[/warn]")
                 return False
@@ -2306,13 +2471,12 @@ class Dungeon:
             self.identify(weapon, announce=False)
             self.message(
                 f"[success]The {style_text(weapon.name, 'weapons')} is imbued with "
-                f"{style_text(brand, 'item')}[/success]"
+                f"{style_text(brand.replace('_', ' '), 'item')}.[/success]"
             )
             return True
         if effect == "acquirement":
             self.message(read)
-            self._do_acquirement()
-            return True
+            return self._do_acquirement()  # cancelling keeps the scroll
         # Fallback: no handler.
         self.message(f"{read} (no effect implemented for {effect!r})")
         return True
@@ -2490,8 +2654,9 @@ class Dungeon:
             if e.health <= 0:
                 self.on_enemy_death(e)
 
-    def _do_acquirement(self) -> None:
-        """Offer the player a choice of 3 items tailored to their skills (or 500 gold)."""
+    def _do_acquirement(self) -> bool:
+        """Offer the player a choice of 3 items tailored to their skills (or 500 gold).
+        Returns False if the player cancelled (the scroll is not used up)."""
         player = self.player
         # Build a pool biased toward the player's high skills.
         pool = []
@@ -2506,58 +2671,42 @@ class Dungeon:
                     pool.extend(self.db.item_db.spellbooks)
                 if lvl >= 2.0 and skill in ("Long Blades", "Short Blades", "Maces & Flails",
                                               "Axes", "Polearms", "Staves", "Ranged", "Throwing"):
-                    pool.extend(self.db.item_db.weapons)
+                    pool.extend(self._loot_weapons())
                 if lvl >= 1.5 and skill == "Armour":
                     pool.extend(self.db.item_db.armour)
         # Always offer some potions / scrolls
         pool.extend(self.db.item_db.potions)
         pool.extend(self.db.item_db.scrolls)
-        if not pool:
-            pool = list(self.db.item_db.items)
+        # De-duplicate by name (spellbooks/weapons can be added once per skill).
+        unique = {}
+        for item in pool:
+            unique.setdefault(item.name, item)
+        pool = list(unique.values())
         offerings = []
-        chosen = random.sample(pool, min(3, len(pool)))
-        for item in chosen:
-            if isinstance(item, DungeonWeapon):
-                lo, hi = item.attack_range
-                detail = f"Atk {item.base_attack} (+{lo}-{hi}), {item.accuracy}% acc"
-            elif isinstance(item, DungeonArmour):
-                detail = f"AC {item.ac}, {item.slot}"
-            elif isinstance(item, DungeonPotion):
-                detail = f"heals +{item.hp_change} HP"
-            elif isinstance(item, DungeonScroll):
-                detail = f"{item.effect.replace('_', ' ')}"
-            elif isinstance(item, DungeonSpellBook):
-                detail = f"teaches {', '.join(item.spells)}"
-            else:
-                detail = item.description
-            offerings.append((item, detail))
-        if len(offerings) < 3:
-            # Pad with random items if not enough
-            extras = random.sample(list(self.db.item_db.items),
-                                   min(3 - len(offerings), len(self.db.item_db.items)))
-            for item in extras:
-                if any(it is item for it, _ in offerings):
-                    continue
-                offerings.append((item, item.description))
+        for item in random.sample(pool, min(3, len(pool))):
+            item = copy.copy(item)
+            if isinstance(item, DungeonArmour):
+                item.resistances = dict(getattr(item, "resistances", {}) or {})
+            offerings.append((item, self.menu._detail(item)))
         choice = self.menu.choose_acquirement(offerings)
         if choice[0] == "cancel":
-            return
+            self.message("[flavor]You let the magic fade unused; the scroll remains.[/flavor]")
+            return False
         if choice[0] == "gold":
             _, amount = choice
             player.coins += amount
-            self.message(f"[success]{amount} gold coins materialise at your feet.[/success]")
-            return
+            self.message(f"[success]{amount} gold coins tumble into your purse.[/success]")
+            return True
         item = choice[1]
+        self.identify(item, announce=False)
         # Place in inventory if room, otherwise at feet
         if len(player.inventory) < player.max_inventory:
             player.inventory.append(item)
-            self.identify(item, announce=False)
             self.message(f"[success]You acquire a {style_text(item.name, 'item')}.[/success]")
         else:
-            cell = self.map.matrix[player.y][player.x]
-            import copy
-            cell.items.append(copy.copy(item))
+            self.player.cell.items.append(item)
             self.message(f"[success]A {style_text(item.name, 'item')} appears at your feet.[/success]")
+        return True
 
     def search(self) -> None:
         if self.map.search(self.player.y, self.player.x):
@@ -2660,6 +2809,8 @@ class Dungeon:
             self.ranged_attack(enemy, weapon)
         else:
             self.message("Your shot flies wide and strikes nothing.")
+            if isinstance(weapon, DungeonThrowable):
+                self._drop_missile(weapon, ty, tx)
             self._consume_throwable(weapon)
         # Ranged cost = weapon's delay (bows/crossbows slow, throwables default 10).
         return max(1, getattr(weapon, "delay", TURN))
@@ -2879,9 +3030,17 @@ class Dungeon:
             self._consume_throwable(weapon)
             return
         dmg_bonus, acc_bonus = self.player.combat_bonus()
-        if random.randint(1, 100) <= weapon.accuracy + acc_bonus:
+        enchant = getattr(weapon, "enchant", 0)
+        blind_pen = 30 if self.player.status.has("blind") else 0
+        hit = random.randint(1, 100) <= weapon.accuracy + acc_bonus + enchant - blind_pen
+        if hit:
             raw = random.randint(weapon.attack_range[0], weapon.attack_range[1])
-            damage = max(1, weapon.base_attack + raw + dmg_bonus)
+            damage = max(1, weapon.base_attack + raw + dmg_bonus + enchant)
+            archery = self.player.ranged_damage_bonus()  # Archery ego gloves/helmet
+            if archery:
+                damage = max(1, int(damage * (1.0 + archery)))
+            if enemy.status.has("vulnerable"):
+                damage = int(damage * 1.5)
             self.message(f"You {verb} {wn} at the {en}." if thrown
                          else f"You shoot the {en} with your {wn}.", drop=damage)
             enemy.health -= damage
@@ -2889,13 +3048,33 @@ class Dungeon:
                 self.on_enemy_death(enemy)
             else:
                 self.player.apply_weapon_on_hit(weapon, enemy)
+                if getattr(weapon, "brand", None):
+                    self.player.apply_weapon_brand(weapon, enemy)
+                if enemy.health <= 0:
+                    self.on_enemy_death(enemy)
         else:
             self.message(f"Your {'throw' if thrown else 'shot'} whistles past the {en}.")
+        if thrown and not hit:
+            self._drop_missile(weapon, enemy.y, enemy.x)
         self._consume_throwable(weapon)
         if not thrown:
             delay = self.player.ranged_encumbrance_delay()
             if delay:
                 self.player.energy -= delay
+
+    def _drop_missile(self, weapon, y: int, x: int) -> None:
+        """A thrown item that misses lands on (or next to) its target tile."""
+        spot = None
+        for dy, dx in [(0, 0)] + list(DIR_DELTA.values()):
+            ny, nx = y + dy, x + dx
+            if self.map.in_bounds(ny, nx) and self.map.matrix[ny][nx].walkable:
+                spot = (ny, nx)
+                break
+        if spot is None:
+            return
+        dropped = copy.copy(weapon)
+        dropped.count = 1
+        self.map.matrix[spot[0]][spot[1]].items.append(dropped)
 
     def _consume_throwable(self, weapon) -> None:
         """Deplete one unit of a thrown item's stack, dropping it from the pack at zero."""
@@ -2911,10 +3090,11 @@ class Dungeon:
         if self.player.health >= self.player.max_health and self.player.mp >= self.player.max_mp:
             self.message("[flavor]You are already fully rested.[/flavor]")
             return
-        self.message("[flavor]You begin to rest...[/flavor]")
-        for _ in range(5000):
+        self.message("[flavor]You begin to rest... (any key to stop)[/flavor]")
+        last_hp = self.player.health
+        for i in range(2000):
             if self.over:
-                break
+                return
             if self.player.health <= 0:
                 self.game_over("dead")
                 return
@@ -2923,15 +3103,21 @@ class Dungeon:
                 name = visible[0].name
                 self.message(f"[warn]Rest interrupted: a {style_text(name, 'enemy')} is in view.[/warn]")
                 return
+            if self.player.health < last_hp:
+                self.message("[warn]Rest interrupted: you are losing health![/warn]")
+                return
+            if keys.key_pressed():
+                keys.read_key()
+                self.message("[flavor]You stop resting.[/flavor]")
+                return
+            last_hp = self.player.health
             self.spend_turn(TURN)
             self.advance_world()
             if self.player.health >= self.player.max_health and self.player.mp >= self.player.max_mp:
-                self.message("[success]You are fully healed.[/success]")
+                self.message("[success]You are fully rested.[/success]")
                 return
-            self.render()
-            time.sleep(0.01)
-            if _ % 50 == 0:
-                self.message("[flavor]You continue to rest...[/flavor]")
+            if i % 10 == 0:
+                self.render()
         self.message("[warn]You finish resting, though not fully recovered.[/warn]")
 
     def autoexplore(self) -> None:
@@ -3141,7 +3327,10 @@ class Dungeon:
 
     # --- main loop ------------------------------------------------------
     def gameloop(self) -> None:
-        self.time = DungeonTimeData(game=self)
+        if getattr(self, "time", None) is None:
+            self.time = DungeonTimeData(game=self)
+        else:
+            self.time.reset()  # resumed game: keep restored elapsed, restart the clock now
         self.log.info(f"started game at {time.time():.2f}")
         self.player.energy = TURN
         while not self.over:
@@ -3158,8 +3347,9 @@ class Dungeon:
         """Dispatch one keypress. Returns the energy cost of the action (0 if no
         turn was spent, TURN for a standard action, attack_cost for melee attacks)."""
         # Phase 0+: paralysis skips the player's turn but still consumes time.
-        if self.player.status.has("paralysis") and key not in ("?", "!"):
-            self.message("[petrify]You are paralysed and cannot act![/petrify]")
+        if (self.player.status.has("paralysis") or self.player.status.has("petrify")) \
+                and key not in ("?", keys.ESC):
+            self.message("[petrify]You are held rigid and cannot act![/petrify]")
             return TURN
         # Clear stair-view overlay on any key that isn't cycling stair views.
         if key not in ("[", "]") and self.camera_override is not None:
@@ -3169,7 +3359,7 @@ class Dungeon:
         direction = keys.read_direction(key)
         if direction:
             if self.player.status.has("confusion") and random.random() < 0.5:
-                direction = random.choice(list(keys.MOVE_KEYS.values()))
+                direction = random.choice(list(DIRS.keys()))
             return self.player.move(direction)
         if key == "g":
             return TURN if self.pickup() else 0
@@ -3177,17 +3367,16 @@ class Dungeon:
             self.menu.armor_ui()
             return 0
         if key in ("d", "i"):
-            self.menu.pack()
-            return 0
+            return self.menu.pack()
         if key == "f":
             return self.fire()  # fire() returns cost directly
         if key == "o":
             self.autoexplore()
             return 0
-        if key == ">":
-            return TURN if self.descend() else 0
-        if key == "<":
-            return TURN if self.ascend() else 0
+        if key in (">", "<"):
+            # Taking stairs resets energy on arrival (enter_level), so no extra cost here.
+            self.descend() if key == ">" else self.ascend()
+            return 0
         if key == "G":
             self.goto_stairs_menu()
             return 0
@@ -3226,7 +3415,7 @@ class Dungeon:
         if key == "p":
             self.time.pause_menu()
             return 0
-        if key == "~":
+        if key == "~" and os.environ.get("DUNGEON_GODMODE") == "1":
             self.godmode = not self.godmode
             if self.godmode:
                 self.map.reveal_all()
@@ -3246,7 +3435,8 @@ class Dungeon:
                 border_style="grey37"))
             confirm = keys.read_key()
             if confirm == "S":
-                self.save_game()
+                if not self.save_game():
+                    return 0
                 self.over = True
                 self.log.info("game exited by player (saved)")
                 clear_screen()
@@ -3306,7 +3496,7 @@ class Dungeon:
             "[controls]arrows[/controls] or [controls]hjkl[/controls]  move / attack (walk into a monster)\n"
             "[controls]yubn[/controls]  diagonal movement (nw / ne / sw / se)\n"
             "[controls]f[/controls]  fire a ranged weapon or throw (aim, [controls]f[/controls]/[controls]enter[/controls]; [controls]tab[/controls] cycle targets)\n"
-            "[controls]o[/controls]  autoexplore (pauses on enemy or new staircase)\n"
+            "[controls]o[/controls]  autoexplore (stops on enemies, new stairs, or any key)\n"
             "[controls]g[/controls]  pick up items (choose which, or take all)\n"
             "[controls]i[/controls] / [controls]d[/controls]  open pack - use, equip, unequip, drop\n"
             "[controls]A[/controls]  armour management\n"
@@ -3321,9 +3511,8 @@ class Dungeon:
             "[controls]s[/controls]  search for secret doors and traps\n"
             "[controls]S[/controls]  save game to disk\n"
             "[controls].[/controls] or [controls]space[/controls]  wait one turn\n"
-            "[controls]5[/controls]  rest until fully healed (interrupted by enemies)\n"
-            "[controls]?[/controls]  this manual    [controls]p[/controls]  pause    [controls]esc[/controls] quit\n"
-            "[controls]~[/controls]  toggle god mode (dev)\n\n"
+            "[controls]5[/controls]  rest until healed (stops on enemies, damage or any key)\n"
+            "[controls]?[/controls]  this manual    [controls]p[/controls]  pause    [controls]esc[/controls] quit\n\n"
             f"Press {style_text('any key', 'controls')} to return.",
             border_style="grey37"))
         keys.read_key()
@@ -3334,12 +3523,13 @@ class Dungeon:
             "Win condition: collect all [success]three shards[/success] of the Broken Sigil\n"
             "and escape to the surface.\n\n"
             "Shards are found on depths [move_count]6, 7, 8[/move_count], each guarded by a boss:\n"
-            "  [fail]Flame Guardian[/fail] (deep 6), [fail]Stone Guardian[/fail] (deep 7),\n"
-            "  [fail]Shadow Guardian[/fail] (deep 8).\n\n"
+            "  [fail]Flame Guardian[/fail] (depth 6), [fail]Stone Guardian[/fail] (depth 7),\n"
+            "  [fail]Shadow Guardian[/fail] (depth 8).\n\n"
             "Once you hold all three shards, the exit unlocks. Return to\n"
             "depth 1, find the up-stairs, and climb out.\n\n"
             "Monsters get tougher on deeper floors. Stock up, level up, and\n"
             "prepare before challenging the guardians.\n\n"
+            "Death is permanent: a fallen hero's save file is erased.\n\n"
             f"Press {style_text('any key', 'controls')} to return.",
             border_style="grey37"))
         keys.read_key()
@@ -3348,16 +3538,17 @@ class Dungeon:
         self.print(Panel(
             "[menu_header]Combat[/menu_header]\n\n"
             "Walk [controls]into[/controls] a monster to attack it (\"bump attack\").\n"
-            "Melee damage depends on your weapon, strength, and skills.\n"
-            "Accuracy is checked against the target's evasion.\n\n"
+            "Melee damage depends on your weapon, its enchantment and brand,\n"
+            "your level, Might, and your Fighting / weapon skills.\n\n"
             "[controls]f[/controls] enters ranged aiming mode. Move cursor with arrows,\n"
             "[controls]tab[/controls] cycles targets. Press [controls]f[/controls]/[controls]enter[/controls] to fire.\n"
-            "Ranged attacks use ammo (arrows, bolts, stones) from your pack.\n\n"
-            "Damage shown in message log. Watch your [fail]HP bar[/fail] in HUD.\n"
-            "Monsters chase you if they detect you (line-of-sight).\n"
-            "You can kite around corners or through doors to lose pursuers.\n\n"
-            "Two-handed weapons hit harder but reduce accuracy.\n"
-            "Fighting from [warn]shallow water[/warn] or [warn]deep water[/warn] may slow you.\n\n"
+            "Bows, crossbows and slings never run out of shots. Thrown items\n"
+            "(stones, darts, javelins...) are used up; misses land on the floor.\n\n"
+            "Damage is shown in the message log. Watch your [fail]HP bar[/fail].\n"
+            "Sleeping monsters wake when they see you - heavy armour is noisy.\n"
+            "Monsters can open doors, but corridors stop you being surrounded.\n\n"
+            "Some monsters explode, split, breathe fire or cast spells.\n"
+            "Use [controls]x[/controls] to examine a monster before engaging.\n\n"
             f"Press {style_text('any key', 'controls')} to return.",
             border_style="grey37"))
         keys.read_key()
@@ -3369,12 +3560,13 @@ class Dungeon:
             "[controls]A[/controls] opens armour management (body, shield, helmet, cloak, gloves, boots).\n"
             "Weapons are one-handed or two-handed. Two-handed = more damage,\n"
             "  less accuracy. Can't use a shield with a two-handed weapon.\n\n"
-            "Item types: potions ([warn]![/warn]), scrolls ([warn]?[/warn]), weapons ([warn])[/warn]),\n"
-            "  armour ([warn][[/warn]), spellbooks ([warn]+[/warn]), shards ([warn]o[/warn]).\n\n"
-            "Gold ([warn]$[/warn]) is used at NPC traders. Carry weight limit:\n"
-            "  max_inventory items. Stash unneeded gear or sell it.\n\n"
-            "Throwing weapons (darts, javelins, tomahawks) stack in pack.\n"
-            "Press [controls]f[/controls] to fire them without equipping.\n\n"
+            "Item types: potions ([warn]![/warn]), scrolls ([warn]?[/warn]), weapons and staves ([warn])[/warn]),\n"
+            "  armour ([warn][[/warn]), throwables ([warn]/[/warn]), spellbooks ([warn]=[/warn]), shards ([warn]*[/warn]).\n\n"
+            "Gold ([warn]$[/warn]) buys goods from traders and healing from Healers.\n"
+            "Your pack holds a limited number of items; drop what you don't need.\n"
+            "Using, equipping or dropping an item takes a turn.\n\n"
+            "Throwing weapons (stones, darts, javelins) stack in the pack.\n"
+            "Press [controls]f[/controls] to throw them without equipping.\n\n"
             f"Press {style_text('any key', 'controls')} to return.",
             border_style="grey37"))
         keys.read_key()
@@ -3383,15 +3575,15 @@ class Dungeon:
         self.print(Panel(
             "[menu_header]Identification System[/menu_header]\n\n"
             "Potions and scrolls start [warn]unidentified[/warn]. You see only an\n"
-            "appearance (e.g. \"potion of yellow liquid\", \"scroll of Ytorb\").\n\n"
+            "appearance (e.g. \"fizzy potion\", \"scroll labelled XYZZY\").\n\n"
             "[controls]Use[/controls] (quaff/read) an item to discover its true name.\n"
             "Identified items show their real name in future drops.\n\n"
-            "Effects can be helpful or harmful. Quaffing a random potion\n"
-            "might heal you - or poison you. Reading an unknown scroll\n"
-            "might reveal the map - or summon monsters.\n\n"
-            "Risk vs reward: use items when you need them, or wait until\n"
-            "you can identify safely (e.g. in a cleared room).\n\n"
-            "Some NPCs may sell identified items at a premium.\n\n"
+            "Potions are always helpful. Scrolls are riskier: an unknown\n"
+            "scroll might reveal the map - or make a deafening noise,\n"
+            "summon monsters, or set your foes ablaze.\n\n"
+            "Read unknown scrolls in a cleared room, not mid-fight.\n"
+            "A Scroll of Identification reveals one unknown item.\n"
+            "Traders show true names, and buying an item identifies it.\n\n"
             f"Press {style_text('any key', 'controls')} to return.",
             border_style="grey37"))
         keys.read_key()
@@ -3420,15 +3612,16 @@ class Dungeon:
             "Status effects appear in the HUD status line.\n\n"
             "[success]Beneficial:[/success]\n"
             "  [controls]Might[/controls]  +damage, lasts several turns\n"
-            "  [controls]Haste[/controls]  act more frequently (double speed)\n"
+            "  [controls]Haste[/controls]  act 50% more often\n"
             "  [controls]Regen[/controls]  heal HP over time\n"
-            "  [controls]Curing[/controls]  cures poison, restores a bit of HP\n\n"
+            "  [controls]Curing[/controls]  removes poison, slow, confusion and more\n\n"
             "[fail]Harmful:[/fail]\n"
-            "  [fail]Poison[/fail]  take damage each turn until cured\n"
-            "  [fail]Slow[/fail]  act less frequently (half speed)\n"
-            "  [fail]Confusion[/fail]  movement becomes uncontrollable\n\n"
-            "Potions grant buffs. Monster attacks (e.g. poison needles,\n"
-            "slow bolts) inflict debuffs. Check the message log.\n\n"
+            "  [fail]Poison/Bleed/Burn[/fail]  damage each turn\n"
+            "  [fail]Slow[/fail]  act less often    [fail]Confusion[/fail]  stumble randomly\n"
+            "  [fail]Paralysis/Petrify[/fail]  lose your turns    [fail]Held[/fail]  can't walk away\n"
+            "  [fail]Blind[/fail]  -30 accuracy    [fail]Vulnerable[/fail]  +50% damage taken\n"
+            "  [fail]Corrosion[/fail]  -2 AC    [fail]Draining[/fail]  max HP lowered for a while\n\n"
+            "Monsters suffer the same effects. Afraid monsters flee.\n\n"
             f"Press {style_text('any key', 'controls')} to return.",
             border_style="grey37"))
         keys.read_key()
@@ -3439,12 +3632,12 @@ class Dungeon:
             "Friendly NPCs appear on dungeon floors. Walk into them to\n"
             "interact. Press [controls]space[/controls] to step past without trading.\n\n"
             "[controls]Chemist[/controls]  sells potions (healing, buffs, curing)\n"
-            "[controls]Blacksmith[/controls]  buys/sells weapons and armour\n"
-            "[controls]Merchant[/controls]  general goods: scrolls, food, supplies\n"
-            "[controls]Fletcher[/controls]  ranged weapons and ammunition\n"
+            "[controls]Blacksmith[/controls]  sells weapons and armour\n"
+            "[controls]Merchant[/controls]  general goods: scrolls, spellbooks, supplies\n"
+            "[controls]Fletcher[/controls]  ranged weapons and throwing weapons\n"
             "[controls]Healer[/controls]  restores HP for gold (cost scales with missing HP)\n\n"
-            "NPCs have base stock plus random extra items each game.\n"
-            "Prices are fixed per item. Sell unwanted gear for gold.\n\n"
+            "Stock is randomised each game. Prices are fixed per item;\n"
+            "traders do not buy items back (yet).\n\n"
             "If you have the LLM feature enabled, NPCs greet you with\n"
             "unique dialogue based on their personality.\n\n"
             f"Press {style_text('any key', 'controls')} to return.",
@@ -3457,13 +3650,14 @@ class Dungeon:
             "[controls]@[/controls]  you (the player)\n"
             "[controls]#[/controls]  wall    [controls].[/controls]  floor    [controls]+[/controls]  door\n"
             "[controls]>[/controls]  down-stairs    [controls]<[/controls]  up-stairs\n"
-            "[controls]~[/controls]  shallow water  [controls]≈[/controls]  deep water\n"
-            "[controls]%[/controls]  shrub    [controls]♂[/controls]  mushroom    [controls]%[/controls]  rubble\n"
-            "[controls]^[/controls]  hidden trap (revealed by searching)\n\n"
+            "[controls]~[/controls]  shallow water  [controls]≈[/controls]  deep water  [controls]▒[/controls]  lava  [controls]░[/controls]  chasm\n"
+            "[controls]♣[/controls]  tree    [controls],[/controls]  grass    [controls];[/controls]  mud    [controls]_[/controls]  altar\n"
+            "[controls]%[/controls]  shrub    [controls]\"[/controls]  mushroom    [controls]:[/controls]  rubble\n"
+            "[controls]^[/controls]  trap (hidden until found by searching)\n\n"
             "Monster symbols: various letters and glyphs (see examine mode).\n"
             "[controls]$[/controls]  gold    [controls]![/controls]  potion    [controls]?[/controls]  scroll\n"
-            "[controls])[/controls]  weapon    [controls][[/controls]  armour    [controls]=[/controls]  staff\n"
-            "[controls]+[/controls]  spellbook    [controls]o[/controls]  shard\n\n"
+            "[controls])[/controls]  weapon or staff    [controls][[/controls]  armour    [controls]/[/controls]  throwable\n"
+            "[controls]=[/controls]  spellbook    [controls]*[/controls]  sigil shard\n\n"
             "Use [controls]x[/controls] (examine mode) to inspect any tile in detail.\n"
             "Secret doors look like walls until you [controls]s[/controls]earch nearby.\n\n"
             f"Press {style_text('any key', 'controls')} to return.",
@@ -3477,12 +3671,12 @@ class Dungeon:
             "[controls]•[/controls] Use autoexplore ([controls]o[/controls]) to map floors quickly.\n"
             "[controls]•[/controls] Identify potions/scrolls early - knowledge is power.\n"
             "[controls]•[/controls] Save gold for Healers and Blacksmiths.\n"
-            "[controls]•[/controls] Stairs are one-way until you find the up-stairs.\n"
+            "[controls]•[/controls] Rest ([controls]5[/controls]) to full HP before taking the stairs down.\n"
             "[controls]•[/controls] Kite tough enemies through doors or around corners.\n"
             "[controls]•[/controls] Don't fight multiple enemies at once - use doorways.\n"
             "[controls]•[/controls] Check every floor for hidden vault rooms.\n"
             "[controls]•[/controls] Two-handed weapons trade accuracy for damage.\n"
-            "[controls]•[/controls] Save the game ([controls]S[/controls]) before risky fights.\n"
+            "[controls]•[/controls] Save ([controls]S[/controls]) to stop playing - death erases the save.\n"
             "[controls]•[/controls] Adjust auto-pickup ([controls]\\\\[/controls]) to filter junk.\n\n"
             f"Press {style_text('any key', 'controls')} to return.",
             border_style="grey37"))
@@ -3500,19 +3694,23 @@ class Dungeon:
             "xp": self.player.xp,
             "datetime": str(datetime.datetime.now()),
             "session_id": self.session_id,
+            "godmode": bool(self.godmode),
         })
         winners = sorted(
             [e for e in self.leaderboard.all() if e.get("outcome") == "win"],
             key=operator.itemgetter("time"))
         self.print(f"\n{style_text('[ Hall of Champions ]', 'menu_header')}\n", highlight=False)
         if not winners:
-            self.print("[flavor]No one has escaped with the Orb yet. Be the first.[/flavor]", highlight=False)
+            self.print("[flavor]No one has escaped with the Broken Sigil yet. Be the first.[/flavor]", highlight=False)
         for i, e in enumerate(winners[:10]):
             here = style_text("you", "success") if e["session_id"] == self.session_id else e["name"]
             self.print(f"{i + 1}. {here} - {e['time']}s, {e['moves']} turns", highlight=False)
 
     def game_over(self, how: str) -> None:
+        if self.over:
+            return
         self.over = True
+        delete_save()  # roguelike: a finished run cannot be resumed
         clear_screen()
         if how == "win":
             self.print(Panel(
@@ -3538,6 +3736,8 @@ class Dungeon:
             d = Dungeon(logger=logger, rich_console=rich_console, load_state=load_state)
             d.log.info("dungeon set up is done, starting game")
             d.gameloop()
+        except ReturnToTitle:
+            return
         except SystemExit:
             raise
         except KeyboardInterrupt:

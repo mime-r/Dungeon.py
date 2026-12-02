@@ -1,7 +1,7 @@
 [
     {
         "name": "Robe",
-        "description": "Simple cloth robes. Barely protective, but never slow you down.",
+        "description": "Simple cloth robes. Barely protective, but they never slow you down.",
         "cost": 12,
         "slot": "body",
         "ac": 2,
@@ -25,7 +25,7 @@
     },
     {
         "name": "Troll Leather Armour",
-        "description": "Tough, knotted hide from a troll's hide. Lighter than it looks.",
+        "description": "Tough, knotted troll hide. Lighter than it looks.",
         "cost": 30,
         "slot": "body",
         "ac": 3,

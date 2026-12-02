@@ -157,12 +157,16 @@ class DungeonEnemy:
             return
         player = self.game.player
         hit_chance = max(5, self.accuracy - player.evasion())
+        if self.status.has("blind"):
+            hit_chance = max(5, hit_chance - 30)
         if random.randint(1, 100) < hit_chance:
             damage = (self.attack_base
                       + random.randint(self.attack_range[0], self.attack_range[1])
                       + self.status.potency("might"))
             crit = damage >= self.attack_base + self.attack_range[1]
             damage = max(1, damage - player.armor_class())
+            if player.status.has("vulnerable"):
+                damage = int(damage * 1.5)
             self.game.message(self.texts.critical_hit if crit else self.texts.hit, drop=damage)
             player.health -= damage
             if player.skills:
@@ -179,11 +183,18 @@ class DungeonEnemy:
         if random.randint(1, 100) > self.on_hit.get("chance", 100):
             return
         effect = self.on_hit["effect"]
+        effect = {"constrict": "constricted"}.get(effect, effect)
         self.game.player.status.add(
             effect, self.on_hit.get("duration", 4), self.on_hit.get("potency", 1))
         verb = {"poison": "are poisoned", "slow": "feel sluggish",
-                "confusion": "reel in confusion"}.get(effect, f"are afflicted with {effect}")
-        self.game.message(f"[{effect}]You {verb}![/{effect}]")
+                "confusion": "reel in confusion", "fear": "are gripped by terror",
+                "vulnerable": "feel exposed", "blind": "are blinded",
+                "corrosion": "feel your armour corrode", "bleed": "start bleeding",
+                "paralysis": "are paralysed", "petrify": "are turning to stone",
+                "constricted": "are seized", "drain_max_hp": "feel your life drain away",
+                "drain_mp": "feel your magic drain away"}.get(effect, f"are afflicted with {effect}")
+        style = effect if effect in ("poison", "slow", "confusion", "petrify") else "fail"
+        self.game.message(f"[{style}]You {verb}![/{style}]")
 
     def _closest_summon(self):
         """Return closest living summon and its Chebyshev distance, or (None, 999)."""
@@ -218,16 +229,20 @@ class DungeonEnemy:
         player = self.game.player
         pdist = max(abs(self.y - player.y), abs(self.x - player.x))
         if not self.awake:
-            if pdist <= config.depth.sight_radius + player.stealth_penalty():
+            if pdist <= config.depth.sight_radius + player.stealth_penalty() \
+                    and self.game.map._line_of_sight(self.y, self.x, player.y, player.x):
                 self.awake = True
             else:
                 return
+        if self.status.has("petrify") or self.status.has("paralysis"):
+            return
         if self.status.has("confusion"):
             self._step_confused()
             return
-        if self.status.has("petrify"):
-            return
-        if self.status.has("paralysis"):
+        # Fear: run from the player; only fight back when cornered.
+        if self.status.has("fear"):
+            if not self._step_away_from(player.y, player.x) and pdist <= self.reach:
+                self.attack_player()
             return
         # Decay breath cooldown.
         if self._breath_cd > 0:
@@ -249,12 +264,17 @@ class DungeonEnemy:
             return
         # Stationary: only attack at range (no movement).
         if self.ai == "stationary":
+            if self.breath_weapon and self._breath_cd <= 0 \
+                    and pdist <= int(self.breath_weapon.get("range", 6)):
+                if self.breath_weapon_act(self.game):
+                    return
             # Casters cast in place; ranged mobs shoot.
             if self.spells and self.spell_chance > 0 and random.random() < self.spell_chance:
                 sp = self.pick_spell()
                 if sp is not None and self.cast_spell(sp, self.game):
                     return
-            if self.ranged and self.game.map._line_of_sight(self.y, self.x, player.y, player.x):
+            if self.ranged and pdist <= self.attack_distance \
+                    and self.game.map._line_of_sight(self.y, self.x, player.y, player.x):
                 self.attack_player(ranged=True)
             return
         # Guard: act only if player in line of sight.
@@ -304,41 +324,61 @@ class DungeonEnemy:
             return
         self._step_toward(target.y, target.x)
 
-    def _walkable_neighbors(self):
+    def _walkable_neighbors(self, allow_doors: bool = False):
+        player_loc = self.game.player.location
         for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1),
                         (-1, -1), (-1, 1), (1, -1), (1, 1)):
             ny, nx = self.y + dy, self.x + dx
             if not self.game.map.in_bounds(ny, nx):
                 continue
+            if (ny, nx) == player_loc:
+                continue
             cell = self.game.map.matrix[ny][nx]
-            if not self.passable_for(cell) or cell.occupant is not None:
+            if cell.occupant is not None:
+                continue
+            if allow_doors and cell.terrain == config.terrain.DOOR_CLOSED:
+                yield ny, nx
+                continue
+            if not self.passable_for(cell):
                 continue
             yield ny, nx
 
+    def _move_or_open(self, ny: int, nx: int) -> None:
+        """Step to (ny, nx), or spend the move opening a closed door there."""
+        cell = self.game.map.matrix[ny][nx]
+        if cell.terrain == config.terrain.DOOR_CLOSED:
+            cell.terrain = config.terrain.DOOR_OPEN
+            if (ny, nx) in self.game.map.visible:
+                self.game.message(f"[enemy]The {self.name}[/enemy] opens a door.")
+            return
+        self.game.map.move_occupant(self, ny, nx)
+
     def _step_toward(self, ty: int, tx: int) -> None:
-        moves = [(max(abs(ny - ty), abs(nx - tx)), ny, nx) for ny, nx in self._walkable_neighbors()]
+        moves = [(max(abs(ny - ty), abs(nx - tx)), ny, nx)
+                 for ny, nx in self._walkable_neighbors(allow_doors=True)]
         if not moves:
             return
         best = min(m[0] for m in moves)
         _, ny, nx = random.choice([m for m in moves if m[0] == best])
-        self.game.map.move_occupant(self, ny, nx)
+        self._move_or_open(ny, nx)
 
     def _step_confused(self) -> None:
         options = list(self._walkable_neighbors())
         if options:
             self.game.map.move_occupant(self, *random.choice(options))
 
-    def _step_away_from(self, ty: int, tx: int) -> None:
-        """Move one tile that maximises distance from (ty, tx)."""
-        moves = [(max(abs(ny - ty), abs(nx - tx)), ny, nx) for ny, nx in self._walkable_neighbors()]
+    def _step_away_from(self, ty: int, tx: int) -> bool:
+        """Move one tile that increases distance from (ty, tx). False if cornered."""
+        here = max(abs(self.y - ty), abs(self.x - tx))
+        moves = [(max(abs(ny - ty), abs(nx - tx)), ny, nx)
+                 for ny, nx in self._walkable_neighbors(allow_doors=True)]
+        moves = [m for m in moves if m[0] > here]
         if not moves:
-            return
+            return False
         worst = max(m[0] for m in moves)
-        candidates = [m for m in moves if m[0] == worst]
-        if not candidates:
-            return
-        _, ny, nx = random.choice(candidates)
-        self.game.map.move_occupant(self, ny, nx)
+        _, ny, nx = random.choice([m for m in moves if m[0] == worst])
+        self._move_or_open(ny, nx)
+        return True
 
     def _attempt_constrict_on(self, target) -> None:
         """If this mob constricts, start/maintain constriction on `target`."""
@@ -397,6 +437,13 @@ class DungeonEnemy:
         """
         game = self.game
         ey, ex = self.y, self.x
+        # Release anything we were constricting.
+        for t in list(self.constricting.keys()):
+            if t is game.player:
+                t.status.remove("constricted")
+            elif getattr(t, "_constricted_by", None) is self:
+                delattr(t, "_constricted_by")
+        self.constricting.clear()
         # Shriek: wake everything on the floor (one-shot).
         if self.shriek and not self._shrieked:
             self._shrieked = True
@@ -536,11 +583,10 @@ class DungeonEnemy:
                         game.message(
                             f"[warn]A {minion_name} scrambles out from "
                             f"where {self.name} fell![/warn]")
-            # DCSS behaviour: caster's summons dissolve when the caster dies.
-            for s in list(game.map.summon):
-                if getattr(s, "_summoned_by", None) is self and s.health > 0:
-                    s.health = 0
-                    game.on_summon_death(s)
+        # DCSS behaviour: caster's summons dissolve when the caster dies.
+        for s in list(game.map.enemies):
+            if getattr(s, "_summoned_by", None) is self and s.health > 0:
+                game.dissolve_enemy_summon(s)
 
     def _aoe_damage(self, cy: int, cx: int, radius: int, damage: int, dmg_type: str = "") -> None:
         """Deal `damage` to all valid targets within Chebyshev `radius` of (cy,cx)."""
@@ -548,15 +594,22 @@ class DungeonEnemy:
         if damage <= 0:
             return
         p = game.player
-        if max(abs(p.y - cy), abs(p.x - cx)) <= radius:
+        if max(abs(p.y - cy), abs(p.x - cx)) <= radius and not game.godmode:
             actual = damage
             if dmg_type:
                 actual = p.apply_resistance(dmg_type, damage)
+            # Early floors: a death blast hurts but never one-shots a fresh character.
+            depth = getattr(game, "depth", 9)
+            if depth <= 2:
+                actual = min(actual, max(3, p.max_health // 4))
+            elif depth <= 4:
+                actual = min(actual, max(5, p.max_health // 2))
             p.health = max(0, p.health - actual)
             game.message(
                 f"[fail]You are hit by the blast for {actual} damage![/fail]", drop=actual)
             if p.health <= 0:
                 game.game_over("dead")
+                return
         for e in list(game.map.enemies):
             if e is self or e.health <= 0:
                 continue
@@ -564,6 +617,13 @@ class DungeonEnemy:
                 if dmg_type and e.resistances.get(dmg_type, 0) > 0:
                     continue
                 e.health = max(0, e.health - damage)
+                if e.health <= 0:
+                    game.on_enemy_death(e)
+        for s in list(game.map.summon):
+            if s.health > 0 and max(abs(s.y - cy), abs(s.x - cx)) <= radius:
+                s.health -= damage
+                if s.health <= 0:
+                    game.on_summon_death(s)
 
     def _free_neighbor(self):
         """Return a free walkable (for self) neighbor (y, x) or (None, None)."""
@@ -593,7 +653,9 @@ class DungeonEnemy:
             return
         for t in list(self.constricting.keys()):
             turns = self.constricting[t] - 1
-            if turns <= 0 or t.health <= 0 or self.health <= 0:
+            adjacent = max(abs(t.y - self.y), abs(t.x - self.x)) <= self.reach
+            cured = t is self.game.player and not t.status.has("constricted")
+            if turns <= 0 or t.health <= 0 or self.health <= 0 or not adjacent or cured:
                 self.constricting.pop(t, None)
                 if t is self.game.player:
                     t.status.remove("constricted")
@@ -655,7 +717,7 @@ class DungeonEnemy:
                 # Prefer summon when below summon cap.
                 cap = sp.extra.get("max_active", 99)
                 active = sum(
-                    1 for s in self.game.map.summon
+                    1 for s in self.game.map.enemies
                     if getattr(s, "_summoned_by", None) is self and s.health > 0
                 )
                 if active < cap:
@@ -726,13 +788,16 @@ class DungeonEnemy:
         # Self-range spells (Blink, Ignite Flora) have no target.
         if spell.effect in ("self_teleport", "ignite_flora"):
             return None
+        dist = max(abs(p.y - self.y), abs(p.x - self.x))
+        has_los = self.game.map._line_of_sight(self.y, self.x, p.y, p.x)
         # Touch range: must be adjacent.
         if spell.effect == "touch":
-            dist = max(abs(p.y - self.y), abs(p.x - self.x))
-            if dist <= 1 and self.game.map._line_of_sight(self.y, self.x, p.y, p.x):
-                return p
-            return None
-        return p
+            return p if dist <= 1 and has_los else None
+        # Expanding AoE radiates from the caster: player must be inside it.
+        if spell.effect == "expanding_aoe":
+            radius = int(spell.extra.get("radius", 3))
+            return p if dist <= radius and has_los else None
+        return p if has_los and dist <= config.depth.sight_radius else None
 
     # --- enemy effect handlers ---------------------------------------------
 
@@ -752,13 +817,26 @@ class DungeonEnemy:
                 if dmg <= 0:
                     game.message(f"[{style_tag}]You resist the {spell.damage_type}![/{style_tag}]")
                     return
-            game.message(
-                f"[{style_tag}]{en} is struck by {spell.name} for {dmg}![/{style_tag}]",
-                drop=dmg,
-            )
+            if game.godmode:
+                return
+            if target is game.player:
+                game.message(
+                    f"[{style_tag}]You are struck by {spell.name} for {dmg}![/{style_tag}]",
+                    drop=dmg,
+                )
+            else:
+                game.message(
+                    f"[{style_tag}]{en} is struck by {spell.name} for {dmg}![/{style_tag}]",
+                    drop=dmg,
+                )
             target.health -= dmg
             if target.health <= 0:
-                game.on_enemy_death(target)
+                if target is game.player:
+                    game.game_over("dead")
+                elif getattr(target, "is_summon", False):
+                    game.on_summon_death(target)
+                else:
+                    game.on_enemy_death(target)
             elif spell.status:
                 target.status.add(
                     spell.status["effect"],
@@ -781,13 +859,24 @@ class DungeonEnemy:
                 if dmg <= 0:
                     game.message(f"[{style_tag}]You resist the {spell.damage_type}![/{style_tag}]")
                     return
+            if game.godmode:
+                return
+            verb = {"fire": "sears", "cold": "freezes", "lightning": "shocks",
+                    "poison": "envenoms"}.get(spell.damage_type, "strikes")
+            who = "you" if target is game.player else en
             game.message(
-                f"[{style_tag}]{self.name} reaches out and freezes {en} for {dmg}![/{style_tag}]",
+                f"[{style_tag}]The {self.name} reaches out and {verb} {who} for {dmg}![/{style_tag}]",
                 drop=dmg,
             )
             target.health -= dmg
             if target.health <= 0:
-                game.on_enemy_death(target)
+                if target is game.player:
+                    game.game_over("dead")
+                elif getattr(target, "is_summon", False):
+                    game.on_summon_death(target)
+                else:
+                    game.on_enemy_death(target)
+                return
         if spell.status:
             target.status.add(
                 spell.status["effect"],
@@ -805,11 +894,14 @@ class DungeonEnemy:
                 spell.status["effect"],
                 spell.status.get("duration", 5),
                 spell.status.get("potency", 1))
-        game.message(f"[earth]{en} stiffens as stone creeps across their limbs.[/earth]")
+        if target is game.player:
+            game.message("[earth]You stiffen as stone creeps across your limbs.[/earth]")
+        else:
+            game.message(f"[earth]{en} stiffens as stone creeps across their limbs.[/earth]")
 
     def _enemy_aoe(self, spell, target, game):
         from ..utils import style_text
-        cy, cx = (self.y, self.x) if self.ai == "stationary" else (target.y, target.x)
+        cy, cx = self.y, self.x  # expanding AoE radiates from the caster
         r = spell.extra.get("radius", 3)
         style_tag = {"fire": "fire", "cold": "ice", "lightning": "lightning",
                      "poison": "poison", "force": "arcane"}.get(
@@ -822,19 +914,22 @@ class DungeonEnemy:
             for x in range(max(0, cx - r), min(game.map.max_x, cx + r) + 1):
                 if (y - cy) ** 2 + (x - cx) ** 2 > r * r:
                     continue
-                cell = game.map.matrix[y][x]
-                if cell.occupant is game.player:
+                if (y, x) == game.player.location and not game.godmode:
+                    p = game.player
+                    if not game.map._line_of_sight(cy, cx, y, x):
+                        continue
                     dmg = max(1, random.randint(lo, hi))
                     if not bypass:
-                        dmg = max(1, cell.occupant.apply_resistance(spell.damage_type, dmg))
-                        if dmg <= 0:
-                            continue
-                    cell.occupant.health -= dmg
+                        dmg = max(1, p.apply_resistance(spell.damage_type, dmg))
+                    p.health -= dmg
                     game.message(
                         f"[{style_tag}]{spell.name} washes over you for {dmg}![/{style_tag}]",
                         drop=dmg,
                     )
-                    if cell.occupant.health <= 0:
+                    if spell.status:
+                        p.status.add(spell.status["effect"], spell.status.get("duration", 2),
+                                     spell.status.get("potency", 1))
+                    if p.health <= 0:
                         game.game_over("dead")
                         return
         game.message(
@@ -858,18 +953,19 @@ class DungeonEnemy:
                 if (y - ty) ** 2 + (x - tx) ** 2 > r * r:
                     continue
                 cell = game.map.matrix[y][x]
-                if cell.occupant is game.player:
+                if (y, x) == game.player.location:
+                    if game.godmode:
+                        continue
+                    p = game.player
                     dmg = max(1, random.randint(lo, hi))
                     if not bypass:
-                        dmg = max(1, cell.occupant.apply_resistance(spell.damage_type, dmg))
-                        if dmg <= 0:
-                            continue
-                    cell.occupant.health -= dmg
+                        dmg = max(1, p.apply_resistance(spell.damage_type, dmg))
+                    p.health -= dmg
                     game.message(
                         f"[{style_tag}]{spell.name} detonates on you for {dmg}![/{style_tag}]",
                         drop=dmg,
                     )
-                    if cell.occupant.health <= 0:
+                    if p.health <= 0:
                         game.game_over("dead")
                         return
                 elif cell.occupant and getattr(cell.occupant, "is_summon", False):
@@ -910,7 +1006,8 @@ class DungeonEnemy:
         candidates = []
         for y, x in game.map.visible:
             cell = game.map.matrix[y][x]
-            if cell.walkable and cell.occupant is None and (y, x) != (self.y, self.x):
+            if cell.walkable and cell.occupant is None and (y, x) != (self.y, self.x) \
+                    and (y, x) != game.player.location:
                 candidates.append((y, x))
         if not candidates:
             return
@@ -939,7 +1036,7 @@ class DungeonEnemy:
         # Respect summon cap.
         cap = spell.extra.get("max_active", 99)
         active = sum(
-            1 for s in game.map.summon
+            1 for s in game.map.enemies
             if getattr(s, "_summoned_by", None) is self and s.health > 0
         )
         if active >= cap:
@@ -971,13 +1068,13 @@ class DungeonEnemy:
                 texts=sum_texts, game=game,
                 speed=getattr(d, "speed", 10),
             )
-            summon.is_enemy = False
-            summon.is_summon = True
-            summon.despawn_timer = spell.extra.get("duration", 80)
+            # Monster summons fight for their caster: hostile to the player,
+            # worth no XP/gold, and they fade after a while.
+            summon.summon_timer = spell.extra.get("duration", 40)
             summon.awake = True
             summon._summoned_by = self
             game.map.place_occupant(summon, ny, nx)
-            game.map.summon.append(summon)
+            game.map.enemies.append(summon)
             game.message(
                 f"[arcane]{self.name} traces a sigil; a {style_text(d.name, 'enemy')} appears![/arcane]")
             return
@@ -1022,11 +1119,15 @@ class DungeonEnemy:
         from ..utils import style_text
         game.message(
             f"[{style_tag}]{self.name} {verb}![/{style_tag}]")
+        player_hit = False
         for cy, cx in cells:
             if not game.map.in_bounds(cy, cx):
                 continue
             cell = game.map.matrix[cy][cx]
-            if cell.occupant is game.player:
+            if (cy, cx) == game.player.location:
+                if game.godmode:
+                    continue
+                player_hit = True
                 d = random.randint(lo, hi)
                 d = max(1, game.player.apply_resistance(dtype, d))
                 game.player.health -= d
@@ -1043,9 +1144,10 @@ class DungeonEnemy:
                 if cell.occupant.health <= 0:
                     game.on_summon_death(cell.occupant)
         # Optional on-hit status.
-        if cfg.get("status"):
+        if cfg.get("status") and player_hit:
             st = cfg["status"]
-            if random.randint(1, 100) <= int(st.get("chance", 30)):
+            resisted = game.player.aggregate_resistances().get(dtype, 0) > 0
+            if not resisted and random.randint(1, 100) <= int(st.get("chance", 30)):
                 game.player.status.add(
                     st.get("effect", "burn"),
                     st.get("duration", 3),

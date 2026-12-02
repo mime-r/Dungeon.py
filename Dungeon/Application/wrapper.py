@@ -109,7 +109,10 @@ class GameWrapper:
             if key == keys.ENTER:
                 time.sleep(0.1)
                 Dungeon.__start__(logger=logger, rich_console=self.rich_console)
-                return
+                # Only returns here if the player backed out of character creation.
+                save_state = _read_save_state()
+                self._rerender(save_state)
+                continue
             if key == "r" and save_state is not None:
                 time.sleep(0.1)
                 Dungeon.__start__(

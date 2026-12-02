@@ -9,6 +9,7 @@ class SkillState(str, Enum):
 
 # Weapon name -> skill category mapping
 _WEAPON_SKILL_MAP = {
+    "Sword of Zot": "Long Blades",
     # Maces & Flails
     "Club": "Maces & Flails",
     "Whip": "Maces & Flails",
@@ -191,15 +192,17 @@ class Skill:
             return False
         if amount <= 0:
             return False
+        if self.target is not None and self.level >= self.target:
+            return False  # target already met: a lowered target never un-trains a skill
         cost = self.cost_for_next()
         gain = amount / cost
         old_level = self.level
         self.level = min(self.MAX_LEVEL, self.level + gain)
-        if self.target is not None and self.level >= self.target:
+        if self.target is not None and old_level < self.target <= self.level:
             self.level = self.target
             self.state = SkillState.DISABLED
-        self.level = round(self.level, 3)
-        return self.level != old_level
+        # Report only whole-level gains so kills don't spam "skill is now 3.2!".
+        return int(self.level) > int(old_level)
 
 
 class SkillSet:

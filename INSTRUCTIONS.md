@@ -8,7 +8,7 @@
 
 ### Python
 
-Requires **Python 3.10+** (tested on 3.11 and 3.14).
+Requires **Python 3.10+** (tested on 3.11, 3.12 and 3.14).
 
 Download from https://www.python.org/downloads/
 
@@ -52,10 +52,36 @@ For `windows_terminal.bat`, install Windows Terminal from the
 ### Running from a terminal directly
 
 ```
-python Dungeon/__init__.py
+cd Dungeon
+python Dungeon.py
 ```
 
-Run this from the root `Dungeon.py` directory.
+Use a real terminal window (Windows Terminal, Command Prompt, or any Linux/macOS
+terminal) at least 100 columns wide. IDE "output" panes that are not true terminals
+fall back to line-based input, where you must press Enter after each key.
+
+Your save (`savegame.json`), the leaderboard (`leaderboard.json`) and `logs/` are written
+to the root `Dungeon.py` folder no matter where you launch from (or next to the `.exe`
+for the packaged build).
+
+### Building a standalone executable (optional)
+
+```
+pip install pyinstaller
+pyinstaller Dungeon.spec
+```
+
+The executable is written to `dist/`. Saves, logs and `.env` live next to it.
+
+To build the exe **and** package an itch.io-ready zip (exe, README, LICENSE,
+`.env.example`, `.itch.toml`) in one step:
+
+```
+powershell -ExecutionPolicy Bypass -File scripts\build_release.ps1
+```
+
+Pushing a `v*` tag (e.g. `v2.8.0-alpha`) runs the `Release` GitHub Action, which builds
+the same zip and attaches it to a GitHub release.
 
 ## LLM Configuration (Optional)
 
@@ -101,6 +127,7 @@ cp .env.example .env
 
 ### How it works
 
-On startup, the game probes your LLM provider to confirm it's reachable. If the
-connection fails or no `.env` file is present, all AI features are silently skipped - you
-won't see any errors, the game just generates biomes and flavour text procedurally instead.
+AI features are strictly opt-in: without a `.env` that sets `LLM_PROVIDER`, the game
+never touches the network and skips the AI prompt entirely. With a provider configured,
+the game probes it on startup; if it can't be reached you'll see a one-line notice and
+the game falls back to hand-written biomes and flavour text.

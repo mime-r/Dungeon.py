@@ -1,5 +1,72 @@
 # Changelog
 
+## 2/12/26 v2.8.0-alpha - "Alpha Polish"
+
+A full audit pass: crash fixes, broken mechanics made to work, balance breakers tuned, and
+docs brought in line with the game. First build labelled **alpha**.
+
+**Crash fixes**
+- Depth-5 vault and temple prize weapons no longer spawn as `None` (five names had the wrong capitalisation), which crashed examine/pickup/pack
+- Dying or winning in a resumed game no longer crashes (session id is now saved)
+- Being killed by a monster's Magic Dart / Sting / Venom Bolt / Freeze etc. now ends the run properly instead of crashing
+- Fireball / Chain Lightning aimed at a monster no longer crash
+- Burning terrain no longer crashes when chain explosions add new fires, or when an NPC stands in the flames
+- Linux/macOS: a bare `Esc` no longer hangs waiting for two more keys; `ESC O x` arrows work; non-terminal stdin falls back to line input
+- Packaged build: data, saves, logs and `.env` resolve correctly (`Dungeon.spec` data path fixed; player files live next to the .exe)
+
+**Monsters & combat**
+- The player is now hit by monster area spells (Flame Wave, Blizzard, Fireball, Chain Lightning), breath weapons, burning ground and inner-flame blasts - these previously never touched you. Area spells now need line of sight and radiate from the caster
+- Monsters, summons and split/spawned creatures can no longer step or teleport onto your tile
+- Monsters (and your summons) open doors; closing a door no longer shakes off pursuit
+- Monster-summoned creatures are hostile (they used to fight for you), fade after a while and dissolve when their caster dies
+- Monsters killed by brand damage, chaos or death explosions die properly instead of lingering as 0-HP "zombies"
+- Sleeping monsters need line of sight to wake; stationary turrets respect their range; stationary dragons can breathe
+- Fear, Vulnerable, Blind, Corrosion and constriction now do something (flee / +50% damage taken / -30 accuracy / -2 AC / grabs). Petrify stops the player acting like paralysis. Constriction releases when the constrictor dies or you get away
+- Max-HP drain is now temporary (restored when the effect ends) instead of permanent per tick
+- Distortion and chaos brands can no longer banish or teleport the shard guardians
+- Ranged attacks use weapon enchantment, brand, the Archery ego and Vulnerable; missed throwables land on the floor
+
+**Magic**
+- Spell targeting enforces range, line of sight and visibility (no more sniping through walls)
+- Channelled spells break if the target leaves range or sight
+- A fizzled or miscast spell now costs the turn (MP was spent anyway)
+- Spells 12+ in your list are castable (letter `l` / `q` no longer collide with describe/quit)
+- Canine Familiar is capped at one
+
+**Items & economy**
+- Enchanting/branding your starting kit or an Acquirement item no longer changes every future copy of that item; armour egos no longer leak resistances onto every other copy
+- Save/load keeps worn armour and wielded weapon linked to the pack items (no more invisible duplicates); XP is restored on load
+- Using, equipping or dropping items now costs a turn
+- Trader, pickup, identify, enchant, forget-spell and throw menus page past 9 entries (`,` / `.`)
+- Traders show true item names without identifying the whole item type for free; buying an item identifies it
+- `g` picks up gold when gold auto-pickup is off
+- Sword of Zot and Fists no longer appear as random loot or Acquirement offers; Acquirement de-duplicates offers, hides unidentified details and keeps the scroll if cancelled
+- Merchant stock: removed non-existent bags, added spellbooks
+
+**World generation**
+- Every floor is guaranteed to connect: the down stairs are never sealed behind a secret door, vaults and altars are always reachable, and nothing spawns in sealed pockets
+- Cave vaults are a proper sealed chamber with one secret entrance
+- Cave stairs are placed far apart; no more strips of doors along corridors; scenery never sits on walls or water
+- Shard floors always contain their shard and guardian, even without a vault
+
+**Balance (light)**
+- Death explosions are capped on depths 1-4 so a Bombardier Beetle can't one-shot a new character
+- Natural regeneration is faster (about 1 HP per 10 turns at 25 max HP); resting stops when you take damage or press any key and runs much faster
+- Skill training no longer spams a message per kill (only whole levels are announced); lowering a skill target never un-trains it
+- Harmful on-hit effects fixed for Sacred Lotus (was regen) and Draconian Monk (was might)
+
+**UI & flow**
+- Esc on the class screen really returns to the title; "Save & quit" only quits if the save succeeded; Esc in the pause menu asks before quitting
+- A finished run (death or victory) deletes the save; elapsed time survives save/load and excludes time spent in the manual
+- No `.env` = no AI prompt and no network probe; LLM warnings never print over the game; slow AI requests never block quitting
+- `w`/`a` removed from movement (they clashed with `s` search / `d` pack); numpad Home/PgUp/End/PgDn move diagonally
+- God mode (`~`) only works when `DUNGEON_GODMODE=1` is set, and is recorded on the leaderboard
+- Spellbooks use their own glyph (`=`); in-game manual rewritten to match real mechanics, glyphs and keys
+- Many message fixes ("You feels", "deep 6", "Vault: Vault:", doubled theme names, Orb references)
+
+**Repo**
+- `savegame.json`, `build/` and `dist/` are no longer tracked (added to `.gitignore`)
+
 ## 29/6/26 v2.7.5 - "Autoexplore Cancellation"
 
 **Autoexplore**

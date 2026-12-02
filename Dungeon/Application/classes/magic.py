@@ -185,6 +185,8 @@ def _projectile(spell, player, game, target, mult):
                 if dmg <= 0:
                     game.message(f"[{style_tag}]The {en} resists the {spell.damage_type}.[/{style_tag}]")
                     return
+        if target.status.has("vulnerable"):
+            dmg = int(dmg * 1.5)
         _cast_pause()
         game.message(
             f"[{style_tag}]The {en} {verb}! ({dmg} {spell.damage_type} damage)[/{style_tag}]",
@@ -226,6 +228,7 @@ def _touch(spell, player, game, target, mult):
         target.health -= dmg
         if target.health <= 0:
             game.on_enemy_death(target)
+            return
     if spell.status:
         target.status.add(spell.status["effect"], spell.status.get("duration", 4), spell.status.get("potency", 1))
         status_verb = {"slow": "slows to a crawl", "confusion": "reels in confusion", "poison": "is poisoned", "burn": "catches fire", "petrify": "begins to turn to stone"}
@@ -252,6 +255,13 @@ def continue_channel(spell, player, game) -> bool:
         player._channeling.pop(spell.name, None)
         player._channel_targets.pop(spell.name, None)
         game.message(f"[action]Your {style_text(spell.name, 'item')} snaps off - nothing to strike.[/action]")
+        return False
+    py, px = player.location
+    if max(abs(target.y - py), abs(target.x - px)) > spell.range \
+            or not game.map._line_of_sight(py, px, target.y, target.x):
+        player._channeling.pop(spell.name, None)
+        player._channel_targets.pop(spell.name, None)
+        game.message(f"[action]Your {style_text(spell.name, 'item')} breaks - the target slipped away.[/action]")
         return False
     player.skills.record("Spellcasting")
     for school in spell.schools:
@@ -386,9 +396,8 @@ def _summon(spell, player, game):
     summon._summon_spell_name = spell.name
     game.map.place_occupant(summon, ny, nx)
     game.map.summon.append(summon)
-    game.message(f"[action]You trace a summoning sigil; a small creature scurries into being.[/action]")
     _cast_pause()
-    game.message(f"[action]A {style_text(d.name, 'enemy')} appears beside you.[/action]")
+    game.message(f"[action]You trace a summoning sigil; a {style_text(d.name, 'item')} appears beside you.[/action]")
 
 
 def _ignite_flora(spell, player, game, mult):
@@ -452,7 +461,7 @@ def _explosion(spell, player, game, target, mult):
     if target is None:
         game.message("No target selected.")
         return
-    ty, tx = target
+    ty, tx = (target.y, target.x) if hasattr(target, "y") else target
     r = spell.extra.get("radius", 1)
     bypass = spell.extra.get("bypass_mr", False)
     for y in range(max(0, ty - r), min(game.map.max_y, ty + r) + 1):

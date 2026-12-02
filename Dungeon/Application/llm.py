@@ -14,10 +14,14 @@ import os
 import re
 import urllib.request
 import urllib.error
-from concurrent.futures import ThreadPoolExecutor
+import threading
+from concurrent.futures import Future
 from pathlib import Path
 
 _log = logging.getLogger("dungeon.llm")
+# Never let library warnings print over the game screen.
+_log.addHandler(logging.NullHandler())
+_log.propagate = False
 
 
 def _load_dotenv(path: Path) -> None:
@@ -36,14 +40,19 @@ def _load_dotenv(path: Path) -> None:
         pass
 
 
-# Load .env from the project root (three levels up from this file)
-_load_dotenv(Path(__file__).parent.parent.parent / ".env")
+# Load .env from the project root (or next to the .exe in a frozen build).
+from .utils import app_root  # noqa: E402
+
+_ENV_FILE = app_root() / ".env"
+_load_dotenv(_ENV_FILE)
 
 
 class LLMClient:
     """OpenAI-compatible chat completions client with async support."""
 
     def __init__(self) -> None:
+        # AI is strictly opt-in: without a .env / LLM_PROVIDER we never touch the network.
+        self.configured = bool(os.getenv("LLM_PROVIDER"))
         provider = os.getenv("LLM_PROVIDER", "lm_studio").lower()
 
         if provider == "openai":
@@ -61,9 +70,8 @@ class LLMClient:
 
         self.status: str = "disabled"   # "ok" | "disabled" | error description
         self.enabled: bool = False
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="llm")
 
-        if self._api_key and self._base_url:
+        if self.configured and self._api_key and self._base_url:
             self._probe()
 
     # ------------------------------------------------------------------
@@ -152,9 +160,23 @@ class LLMClient:
             _log.warning("LLM complete failed: %s", e)
             return None
 
+    @staticmethod
+    def _submit(fn, *args, **kwargs) -> Future:
+        """Run `fn` on a daemon thread so a slow request never blocks quitting."""
+        future: Future = Future()
+
+        def runner():
+            try:
+                future.set_result(fn(*args, **kwargs))
+            except BaseException as exc:  # pragma: no cover - complete() already swallows
+                future.set_exception(exc)
+
+        threading.Thread(target=runner, name="llm", daemon=True).start()
+        return future
+
     def complete_async(self, messages: list[dict], **kwargs):
-        """Submit a completion to the background thread. Returns a Future."""
-        return self._executor.submit(self.complete, messages, **kwargs)
+        """Submit a completion to a background thread. Returns a Future."""
+        return self._submit(self.complete, messages, **kwargs)
 
     def complete_json(self, messages: list[dict], **kwargs) -> dict | None:
         """Like complete() but parses the result as a JSON object. Returns None on failure."""
@@ -171,4 +193,4 @@ class LLMClient:
 
     def complete_json_async(self, messages: list[dict], **kwargs):
         """Submit a JSON completion to the background thread. Returns a Future."""
-        return self._executor.submit(self.complete_json, messages, **kwargs)
+        return self._submit(self.complete_json, messages, **kwargs)

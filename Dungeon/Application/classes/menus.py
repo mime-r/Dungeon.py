@@ -35,7 +35,9 @@ def item_detail(item) -> str:
                 return f"{base}, {brand.replace('_', ' ').title()}"
         return base
     if isinstance(item, DungeonPotion):
-        return f"heals +{item.hp_change} HP"
+        if item.hp_change:
+            return f"heals +{item.hp_change} HP"
+        return (getattr(item, "effect", None) or "magical brew").replace("_", " ").title()
     if isinstance(item, DungeonScroll):
         return item.effect.replace("_", " ").title()
     if isinstance(item, DungeonArmour):
@@ -69,6 +71,45 @@ class DungeonMenu:
                 n = int(key)
                 if 1 <= n <= count:
                     return n - 1
+
+    def _pick(self, title: str, items: list, columns: list, row, action: str = "select"):
+        """Paged single-choice list (9 per page, `,`/`.` to flip). Returns item or None.
+
+        `columns` is a list of (header, style[, justify]) tuples (excluding the # column);
+        `row(item)` returns the cell strings for one item.
+        """
+        if not items:
+            return None
+        game = self.game
+        per = self._PAGE_SIZE
+        pages = (len(items) + per - 1) // per
+        page = 0
+        while True:
+            clear_screen()
+            chunk = items[page * per:(page + 1) * per]
+            suffix = f"  [flavor]page {page + 1}/{pages}[/flavor]" if pages > 1 else ""
+            game.print(f"[menu_header]{title}[/menu_header]{suffix}\n", highlight=False)
+            table = Table(expand=False, border_style="grey37")
+            table.add_column("#", style="controls", justify="right")
+            for col in columns:
+                table.add_column(col[0], style=col[1], justify=col[2] if len(col) > 2 else "left")
+            for i, it in enumerate(chunk, 1):
+                table.add_row(str(i), *row(it))
+            game.print(table)
+            nav = f"\n{style_text('1-' + str(len(chunk)), 'controls')} {action}   "
+            if pages > 1:
+                nav += f"{style_text(',', 'controls')}/{style_text('.', 'controls')} page   "
+            nav += f"{style_text('esc', 'controls')} cancel"
+            game.print(nav, highlight=False)
+            key = keys.read_key()
+            if key in (keys.ESC, "q"):
+                return None
+            if key in (",", "<") and page > 0:
+                page -= 1
+            elif key in (".", ">") and page + 1 < pages:
+                page += 1
+            elif key.isdigit() and 1 <= int(key) <= len(chunk):
+                return chunk[int(key) - 1]
 
     def _fists(self):
         return self.game.db.item_db.search_item(name="Fists")
@@ -116,7 +157,14 @@ class DungeonMenu:
 
         player.inventory.sort(key=sort_key)
 
-    def pack(self) -> None:
+    def pack(self) -> int:
+        """Pack screen. Returns the energy cost: one turn if anything was used,
+        (un)equipped or dropped, otherwise 0."""
+        self._spent = False
+        self._pack_loop()
+        return 10 if self._spent else 0
+
+    def _pack_loop(self) -> None:
         game, player = self.game, self.game.player
         page = 0
         while True:
@@ -263,16 +311,19 @@ class DungeonMenu:
                     return False
                 player.equipped = item
                 game.message(f"You wield the {style_text(item.name, 'weapons')}.")
+            self._spent = True
             return False
         if isinstance(item, DungeonArmour):
             return self._toggle_armour(item)
         if isinstance(item, DungeonPotion):
             player.inventory.pop(idx)
             game.apply_potion(item)
+            self._spent = True
             return True
         if isinstance(item, DungeonScroll):
             if game.use_scroll(item):
                 player.inventory.remove(item)
+                self._spent = True
             return True
         if isinstance(item, DungeonSpellBook):
             return self._read_spellbook(item, idx)
@@ -284,12 +335,14 @@ class DungeonMenu:
         if player.armour.get(slot) is item:
             player.armour[slot] = None
             game.message(f"You remove the {style_text(item.name, 'armour')}.")
+            self._spent = True
             return False
         if slot == "shield" and getattr(player.equipped, "hands", "One") == "Two":
             game.message("You need both hands free for your weapon; you can't wear a shield.")
             return False
         player.armour[slot] = item
         game.message(f"You put on the {style_text(item.name, 'armour')}.")
+        self._spent = True
         return False
 
     def _read_spellbook(self, book, idx: int) -> bool:
@@ -309,6 +362,7 @@ class DungeonMenu:
                 game.message(f"[success]You memorise {style_text(spell_name, 'item')}.[/success]")
                 learned += 1
         if learned:
+            self._spent = True
             player.inventory.pop(idx)
             game.message(f"[flavor]The {style_text(book.name, 'item')} crumbles to dust.[/flavor]")
         else:
@@ -327,6 +381,7 @@ class DungeonMenu:
             game.message(f"You drop the {style_text(self._name(item), 'item')}.")
         player.inventory.pop(idx)
         player.cell.items.append(item)
+        self._spent = True
 
     # --- armour overview ------------------------------------------------
     def armor_ui(self) -> None:
@@ -411,7 +466,7 @@ class DungeonMenu:
             game.print(table)
             game.print(f"\n{style_text('letter', 'controls')} toggle   {style_text('/', 'controls')} mode   {style_text('=', 'controls')} target   {style_text('esc', 'controls')} exit", highlight=False)
             key = keys.read_key()
-            if key in (keys.ESC, "q"):
+            if key == keys.ESC:
                 return
             if key == "/":
                 skills.manual_mode = not skills.manual_mode
@@ -483,18 +538,8 @@ class DungeonMenu:
         ]
         if not items:
             return None
-        clear_screen()
-        game.print("[menu_header]Identify which item?[/menu_header]\n", highlight=False)
-        table = Table(expand=False, border_style="grey37")
-        table.add_column("#", style="controls", justify="right")
-        table.add_column("Item", style="item")
-        for i, it in enumerate(items, 1):
-            table.add_row(str(i), self._name(it))
-        game.print(table)
-        game.print(f"\n{style_text('number', 'controls')} identify   "
-                   f"{style_text('esc', 'controls')} cancel", highlight=False)
-        idx = self._read_index(len(items))
-        return None if idx is None else items[idx]
+        return self._pick("Identify which item?", items, [("Item", "item")],
+                          lambda it: (self._name(it),), action="identify")
 
     # --- amnesia (choose a memorised spell to forget) ------------------
     def choose_spell_to_forget(self):
@@ -503,45 +548,26 @@ class DungeonMenu:
         spells = player.known_spells
         if not spells:
             return None
-        clear_screen()
-        game.print("[menu_header]Forget which spell?[/menu_header]\n", highlight=False)
-        table = Table(expand=False, border_style="grey37")
-        table.add_column("#", style="controls", justify="right")
-        table.add_column("Spell", style="item")
-        table.add_column("Schools", style="flavor")
-        table.add_column("Level", style="level", justify="right")
-        for i, sp in enumerate(spells, 1):
-            schools = " / ".join(sp.schools)
-            table.add_row(str(i), sp.name, schools, str(sp.level))
-        game.print(table)
-        game.print(f"\n{style_text('number', 'controls')} forget   "
-                   f"{style_text('esc', 'controls')} cancel", highlight=False)
-        idx = self._read_index(len(spells))
-        return None if idx is None else spells[idx]
+        return self._pick(
+            "Forget which spell?", list(spells),
+            [("Spell", "item"), ("Schools", "flavor"), ("Level", "level", "right")],
+            lambda sp: (sp.name, " / ".join(sp.schools), str(sp.level)), action="forget")
 
     # --- enchant weapon / enchant armour -------------------------------
-    def choose_enchantable_weapon(self, exclude=None):
+    def choose_enchantable_weapon(self, exclude=None, title: str = "Enchant which weapon?"):
         """Pick a weapon in the player's pack. Returns weapon or None."""
-        game, player = self.game, self.game.player
+        player = self.game.player
         items = [it for it in player.inventory
                  if isinstance(it, DungeonWeapon) and it is not exclude]
-        if not items:
-            return None
-        clear_screen()
-        game.print("[menu_header]Enchant which weapon?[/menu_header]\n", highlight=False)
-        table = Table(expand=False, border_style="grey37")
-        table.add_column("#", style="controls", justify="right")
-        table.add_column("Item", style="item")
-        table.add_column("Enchant", style="level", justify="right")
-        for i, it in enumerate(items, 1):
+
+        def row(it):
             ench = getattr(it, "enchant", 0)
-            ench_str = f"+{ench}" if ench >= 0 else str(ench)
-            table.add_row(str(i), self._name(it), ench_str)
-        game.print(table)
-        game.print(f"\n{style_text('number', 'controls')} select   "
-                   f"{style_text('esc', 'controls')} cancel", highlight=False)
-        idx = self._read_index(len(items))
-        return None if idx is None else items[idx]
+            brand = getattr(it, "brand", None)
+            return (self._name(it), f"+{ench}" if ench >= 0 else str(ench),
+                    brand.replace("_", " ").title() if brand else "-")
+        return self._pick(title, items,
+                          [("Item", "item"), ("Enchant", "level", "right"), ("Brand", "flavor")],
+                          row)
 
     def choose_enchantable_armour(self, exclude=None):
         """Pick a body armour or shield in the player's pack."""
@@ -550,25 +576,13 @@ class DungeonMenu:
                  if isinstance(it, DungeonArmour)
                  and it.slot in ("body", "shield")
                  and it is not exclude]
-        if not items:
-            return None
-        clear_screen()
-        game.print("[menu_header]Enchant which armour?[/menu_header]\n", highlight=False)
-        table = Table(expand=False, border_style="grey37")
-        table.add_column("#", style="controls", justify="right")
-        table.add_column("Item", style="item")
-        table.add_column("Slot", style="flavor")
-        table.add_column("AC", style="armour", justify="right")
-        table.add_column("Enchant", style="level", justify="right")
-        for i, it in enumerate(items, 1):
+        def row(it):
             ench = getattr(it, "enchant", 0)
-            ench_str = f"+{ench}" if ench >= 0 else str(ench)
-            table.add_row(str(i), self._name(it), it.slot, str(it.ac), ench_str)
-        game.print(table)
-        game.print(f"\n{style_text('number', 'controls')} select   "
-                   f"{style_text('esc', 'controls')} cancel", highlight=False)
-        idx = self._read_index(len(items))
-        return None if idx is None else items[idx]
+            base = f"SH {it.sh}" if it.slot == "shield" else f"AC {it.ac}"
+            return (self._name(it), it.slot, base, f"+{ench}" if ench >= 0 else str(ench))
+        return self._pick("Enchant which armour?", items,
+                          [("Item", "item"), ("Slot", "flavor"), ("Base", "armour", "right"),
+                           ("Enchant", "level", "right")], row)
 
     # --- blinking target ------------------------------------------------
     def choose_blink_target(self):
@@ -642,45 +656,48 @@ class DungeonMenu:
     # --- ranged: choose which thrown item to use -----------------------
     def choose_throwable(self, throwables: list):
         """Let the player pick which throwable stack to fire when more than one exists."""
-        game = self.game
-        clear_screen()
-        game.print("[menu_header]Throw what?[/menu_header]\n", highlight=False)
-        table = Table(expand=False, border_style="grey37")
-        table.add_column("#", style="controls", justify="right")
-        table.add_column("Item", style="item")
-        table.add_column("Details", style="flavor")
-        for i, it in enumerate(throwables, 1):
-            table.add_row(str(i), self._name(it), self._detail(it))
-        game.print(table)
-        game.print(f"\n{style_text('number', 'controls')} select   "
-                   f"{style_text('esc', 'controls')} cancel", highlight=False)
-        idx = self._read_index(len(throwables))
-        return None if idx is None else throwables[idx]
+        return self._pick("Throw what?", list(throwables),
+                          [("Item", "item"), ("Details", "flavor")],
+                          lambda it: (self._name(it), self._detail(it)))
 
     # --- pick up from the tile you stand on ----------------------------
     def pickup_menu(self, cell) -> int:
         """Let the player choose which of several stacked items to take. Returns count."""
         game, player = self.game, self.game.player
         picked = 0
+        page = 0
+        per = self._PAGE_SIZE
         while cell.items:
             clear_screen()
+            pages = (len(cell.items) + per - 1) // per
+            page = max(0, min(page, pages - 1))
+            chunk = cell.items[page * per:(page + 1) * per]
             full = len(player.inventory) >= player.max_inventory
             game.print(f"[menu_header]Items here[/menu_header]  "
                        f"[inventory]Pack {len(player.inventory)}/{player.max_inventory}[/inventory]"
-                       + ("   [warn]FULL[/warn]" if full else ""), highlight=False)
+                       + ("   [warn]FULL[/warn]" if full else "")
+                       + (f"  [flavor]page {page + 1}/{pages}[/flavor]" if pages > 1 else ""),
+                       highlight=False)
             table = Table(expand=False, border_style="grey37")
             table.add_column("#", style="controls", justify="right")
             table.add_column("Item", style="item")
             table.add_column("Details", style="flavor")
-            for i, it in enumerate(cell.items, 1):
+            for i, it in enumerate(chunk, 1):
                 table.add_row(str(i), self._name(it), self._detail(it))
             game.print(table)
             game.print(f"\n{style_text('number', 'controls')} take one   "
                        f"{style_text('a', 'controls')} take all   "
-                       f"{style_text('esc', 'controls')} done", highlight=False)
+                       + (f"{style_text(',', 'controls')}/{style_text('.', 'controls')} page   " if pages > 1 else "")
+                       + f"{style_text('esc', 'controls')} done", highlight=False)
             key = keys.read_key()
             if key in (keys.ESC, "q"):
                 break
+            if key in (",", "<"):
+                page -= 1
+                continue
+            if key in (".", ">"):
+                page += 1
+                continue
             if key == "a":
                 for it in list(cell.items):
                     if game.collect_item(it):
@@ -690,8 +707,8 @@ class DungeonMenu:
                 continue
             if key.isdigit():
                 n = int(key)
-                if 1 <= n <= len(cell.items):
-                    if game.collect_item(cell.items[n - 1]):
+                if 1 <= n <= len(chunk):
+                    if game.collect_item(chunk[n - 1]):
                         picked += 1
         return picked
 
@@ -714,7 +731,7 @@ class DungeonMenu:
         messages = [
             {"role": "system", "content": (
                 f"You are {npc.name}, a {npc.occupation} in a dungeon. {personality} "
-                f"Reply with ONLY the spoken dialogue - 1-2 sentences, no thinking"
+                f"Reply with ONLY the spoken dialogue - 1-2 sentences, no thinking, "
                 f"no stage directions, no quotation marks, no internal monologue."
             )},
             {"role": "user", "content": (
@@ -747,8 +764,13 @@ class DungeonMenu:
     def trader(self, trader) -> str | None:
         """Returns 'swap' if the player chose to step past the trader."""
         greeting = self._npc_greeting(trader, "trader")
+        page = 0
+        per = self._PAGE_SIZE
         while True:
             stock = trader.stuff
+            pages = max(1, (len(stock) + per - 1) // per)
+            page = max(0, min(page, pages - 1))
+            chunk = stock[page * per:(page + 1) * per]
             clear_screen()
             self.game.print(
                 f"{style_text(trader.name, 'name')} - {style_text(trader.occupation, 'occupation')}"
@@ -756,28 +778,40 @@ class DungeonMenu:
             if greeting:
                 self.game.print(f"[flavor]\"{greeting}\"[/flavor]\n", highlight=False)
             if stock:
-                table = Table(title="For sale", title_style="menu_header", expand=False, border_style="grey37")
+                title = "For sale" + (f" (page {page + 1}/{pages})" if pages > 1 else "")
+                table = Table(title=title, title_style="menu_header", expand=False, border_style="grey37")
                 table.add_column("#", style="controls", justify="right")
                 table.add_column("Item", style="item")
                 table.add_column("Cost", style="coin", justify="right")
                 table.add_column("Details", style="flavor")
-                for i, it in enumerate(stock, 1):
-                    table.add_row(str(i), self._name(it), str(it.cost), self._detail(it))
+                for i, it in enumerate(chunk, 1):
+                    # Shopkeepers know their wares: show true names without
+                    # identifying the item type for the rest of the run.
+                    table.add_row(str(i), it.name, str(it.cost), item_detail(it))
                 self.game.print(table)
             else:
                 self.game.print("\nThe stall is bare.", highlight=False)
-            self.game.print(f"\n{style_text('number', 'controls')} buy   "
-                            f"{style_text('space', 'controls')} step past   "
-                            f"{style_text('esc', 'controls')} leave", highlight=False)
+            nav = f"\n{style_text('number', 'controls')} buy   "
+            if pages > 1:
+                nav += f"{style_text(',', 'controls')}/{style_text('.', 'controls')} page   "
+            nav += (f"{style_text('space', 'controls')} step past   "
+                    f"{style_text('esc', 'controls')} leave")
+            self.game.print(nav, highlight=False)
             key = keys.read_key()
             if key in (keys.ESC, "q"):
                 return None
             if key == keys.SPACE:
                 return "swap"
-            if key.isdigit() and stock:
+            if key in (",", "<"):
+                page -= 1
+                continue
+            if key in (".", ">"):
+                page += 1
+                continue
+            if key.isdigit() and chunk:
                 n = int(key)
-                if 1 <= n <= len(stock):
-                    self._buy(trader, n - 1)
+                if 1 <= n <= len(chunk):
+                    self._buy(trader, page * per + n - 1)
 
     def _buy(self, trader, idx: int) -> None:
         game, player = self.game, self.game.player
@@ -801,7 +835,8 @@ class DungeonMenu:
         player.coins -= item.cost
         player.inventory.append(item)
         trader.stuff.pop(idx)
-        game.message(f"You buy the {style_text(self._name(item), 'item')} for [coin]{item.cost}[/coin] gold.")
+        game.identify(item, announce=False)  # you know what you paid for
+        game.message(f"You buy the {style_text(item.name, 'item')} for [coin]{item.cost}[/coin] gold.")
 
     # --- healer ---------------------------------------------------------
     def healer(self, healer) -> str | None:
@@ -853,7 +888,7 @@ class DungeonMenu:
             keys.read_key()
             return False
 
-        letters = "abcdefghijklmnopqrstuvwxyz"
+        letters = "abcdefghijkmnoprstuvwxyz"  # no 'l' (describe) or 'q' (quit)
         while True:
             clear_screen()
             used_slots = sum(s.level for s in spells)
@@ -1013,7 +1048,7 @@ class DungeonMenu:
             ok = start_channel(spell, player, game, target)
             if ok and spell.cast_text:
                 game.message(f"[flavor]{spell.cast_text}[/flavor]")
-            return ok
+            return True  # MP spent: even a miscast takes the turn
 
         from .magic import resolve_cast
         player.mp -= spell.mp_cost
@@ -1027,7 +1062,7 @@ class DungeonMenu:
                 game.message(f"[flavor]{spell.cast_text}[/flavor]")
             else:
                 game.message(f"[action]You cast {spell.name}.[/action]")
-        return bool(success)
+        return True  # MP spent: even a fizzle takes the turn
 
     def _choose_spell_target(self, spell):
         game = self.game
@@ -1064,14 +1099,19 @@ class DungeonMenu:
                 from .map import DIRS
                 dy, dx = DIRS[d]
                 ny, nx = cursor[0] + dy, cursor[1] + dx
-                if game.map.in_bounds(ny, nx):
+                if game.map.in_bounds(ny, nx) and max(abs(ny - py), abs(nx - px)) <= rng:
                     cursor = [ny, nx]
                     continue
         game._clear_target()
-        enemy = game.map.matrix[cursor[0]][cursor[1]].occupant
+        cy, cx = cursor
+        if (cy, cx) not in game.map.visible or max(abs(cy - py), abs(cx - px)) > rng \
+                or not game.map._line_of_sight(py, px, cy, cx):
+            game.message("[warn]You can't target that spot.[/warn]")
+            return None
+        enemy = game.map.matrix[cy][cx].occupant
         if enemy and getattr(enemy, "is_enemy", False):
             return enemy
         # For explosion, return cursor position
         if spell.effect == "explosion":
-            return tuple(cursor)
+            return (cy, cx)
         return None

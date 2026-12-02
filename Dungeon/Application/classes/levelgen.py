@@ -106,10 +106,115 @@ def generate_level(
     choice = random.choices(list(weights.keys()), weights=list(weights.values()), k=1)[0]
 
     if choice == "cave":
-        return _generate_cave(w, h, is_last, structures=structures, terrain_features=terrain_features, water_density=water_density)
-    if choice == "bsp":
-        return _generate_bsp(w, h, is_last, structures=structures, terrain_features=terrain_features, water_density=water_density)
-    return _generate_rooms(w, h, is_last, structures=structures, terrain_features=terrain_features, water_density=water_density)
+        layout = _generate_cave(w, h, is_last, structures=structures, terrain_features=terrain_features, water_density=water_density)
+    elif choice == "bsp":
+        layout = _generate_bsp(w, h, is_last, structures=structures, terrain_features=terrain_features, water_density=water_density)
+    else:
+        layout = _generate_rooms(w, h, is_last, structures=structures, terrain_features=terrain_features, water_density=water_density)
+    _finalize_connectivity(layout, is_last)
+    return layout
+
+
+# ------------------------------------------------------- connectivity guarantee
+
+_PASSABLE = set(T.walkable) | {T.DOOR_CLOSED}
+
+
+def _reachable(grid, start, w, h, through_secret: bool) -> dict:
+    """BFS distances from `start` over passable terrain."""
+    passable = _PASSABLE | ({T.SECRET_DOOR} if through_secret else set())
+    dist = {start: 0}
+    queue = [start]
+    i = 0
+    while i < len(queue):
+        y, x = queue[i]
+        i += 1
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (-1, 1), (1, -1), (1, 1)):
+            ny, nx = y + dy, x + dx
+            if (ny, nx) in dist or not (0 <= ny < h and 0 <= nx < w):
+                continue
+            if grid[ny][nx] in passable:
+                dist[(ny, nx)] = dist[(y, x)] + 1
+                queue.append((ny, nx))
+    return dist
+
+
+def _carve_to_region(grid, target, region, w, h) -> None:
+    """Dig the shortest orthogonal tunnel from `target` to any cell in `region`."""
+    prev = {target: None}
+    queue = [target]
+    i = 0
+    hit = None
+    while i < len(queue):
+        cur = queue[i]
+        i += 1
+        if cur in region:
+            hit = cur
+            break
+        y, x = cur
+        for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+            ny, nx = y + dy, x + dx
+            if (ny, nx) in prev or not (0 < ny < h - 1 and 0 < nx < w - 1):
+                continue
+            prev[(ny, nx)] = cur
+            queue.append((ny, nx))
+    while hit is not None:
+        y, x = hit
+        if grid[y][x] not in _PASSABLE and grid[y][x] != T.SECRET_DOOR:
+            grid[y][x] = T.FLOOR
+        hit = prev[hit]
+
+
+def _finalize_connectivity(layout, is_last: bool) -> None:
+    """Guarantee a playable floor: the down stairs and the vault are reachable,
+    the stairs are far enough apart, and nothing spawns in sealed-off pockets."""
+    grid, w, h = layout.terrain, layout.width, layout.height
+    if not layout.stairs_up:
+        return
+    # Break up strips of doors created where corridors hug a room edge.
+    for y in range(1, h - 1):
+        for x in range(1, w - 1):
+            if grid[y][x] == T.DOOR_CLOSED and any(
+                    grid[y + dy][x + dx] == T.DOOR_CLOSED for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1))):
+                grid[y][x] = T.FLOOR
+    reach = _reachable(grid, layout.stairs_up, w, h, through_secret=True)
+    targets = []
+    if layout.stairs_down:
+        targets.append(layout.stairs_down)
+    if layout.vault_cells:
+        targets.append(layout.vault_cells[len(layout.vault_cells) // 2])
+    if layout.altar:
+        targets.append(layout.altar)
+    for t in targets:
+        if t not in reach:
+            _carve_to_region(grid, t, set(reach), w, h)
+            reach = _reachable(grid, layout.stairs_up, w, h, through_secret=True)
+    # The stairs down must never sit behind a secret door.
+    if layout.stairs_down:
+        open_reach = _reachable(grid, layout.stairs_up, w, h, through_secret=False)
+        if layout.stairs_down not in open_reach:
+            for y in range(h):
+                for x in range(w):
+                    if grid[y][x] == T.SECRET_DOOR:
+                        grid[y][x] = T.DOOR_CLOSED
+            reach = _reachable(grid, layout.stairs_up, w, h, through_secret=True)
+        # Too close together (cave layouts)? Move the down stairs to the far end.
+        open_reach = _reachable(grid, layout.stairs_up, w, h, through_secret=False)
+        reserved = set(layout.vault_cells) | set(layout.temple_cells) | {layout.altar}
+        if open_reach.get(layout.stairs_down, 0) < config.map.min_distance:
+            far = [c for c, d in open_reach.items()
+                   if grid[c[0]][c[1]] == T.FLOOR and c not in reserved]
+            if far:
+                best = max(far, key=lambda c: open_reach[c])
+                if open_reach[best] > open_reach.get(layout.stairs_down, 0):
+                    oy, ox = layout.stairs_down
+                    grid[oy][ox] = T.FLOOR
+                    layout.stairs_down = best
+                    grid[best[0]][best[1]] = T.STAIRS_DOWN
+    # Only spawn things where the player can actually get to.
+    layout.floor_cells = [c for c in layout.floor_cells
+                          if c in reach and c != layout.stairs_down
+                          and grid[c[0]][c[1]] in _SPAWNABLE]
 
 
 # ------------------------------------------------------------ rooms & corridors
@@ -397,24 +502,32 @@ def _place_cave_vault(layout, grid, interior_floor, is_last, w, h) -> None:
     floor_list = sorted(interior_floor)
     if len(floor_list) < 6:
         return
-    vault_center = floor_list[random.randint(len(floor_list) // 3, 2 * len(floor_list) // 3)]
-    cy, cx = vault_center
-    vault_cells = []
+    stairs = {layout.stairs_up, layout.stairs_down}
+    for _attempt in range(40):
+        cy, cx = floor_list[random.randint(len(floor_list) // 3, 2 * len(floor_list) // 3)]
+        if not (3 <= cy < h - 3 and 3 <= cx < w - 3):
+            continue
+        if any((cy + dy, cx + dx) in stairs for dy in range(-3, 4) for dx in range(-3, 4)):
+            continue
+        break
+    else:
+        return
+    vault_cells = [(cy + dy, cx + dx) for dy in (-1, 0, 1) for dx in (-1, 0, 1)]
+    for (vy, vx) in vault_cells:
+        grid[vy][vx] = T.FLOOR
+    # Solid ring around the chamber...
     for dy in range(-2, 3):
         for dx in range(-2, 3):
-            ny, nx = cy + dy, cx + dx
-            if 0 < ny < h - 1 and 0 < nx < w - 1:
-                if grid[ny][nx] == T.FLOOR or grid[ny][nx] == T.WALL:
-                    grid[ny][nx] = T.FLOOR
-                    vault_cells.append((ny, nx))
+            if max(abs(dy), abs(dx)) == 2:
+                grid[cy + dy][cx + dx] = T.WALL
     layout.vault_cells = vault_cells
-    if not is_last and vault_cells:
-        for (vy, vx) in vault_cells:
-            for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
-                ny, nx = vy + dy, vx + dx
-                if 0 <= ny < h and 0 <= nx < w and grid[ny][nx] == T.FLOOR and (ny, nx) not in vault_cells:
-                    grid[ny][nx] = T.SECRET_DOOR
-                    break
+    # ...pierced by a single entrance (secret unless this is the last floor).
+    ey, ex = random.choice([(cy - 2, cx), (cy + 2, cx), (cy, cx - 2), (cy, cx + 2)])
+    grid[ey][ex] = T.DOOR_CLOSED if is_last else T.SECRET_DOOR
+    # Make sure the entrance opens onto the cave (the connectivity pass will tunnel if not).
+    oy, ox = ey + (ey - cy) // 2, ex + (ex - cx) // 2
+    if 0 < oy < h - 1 and 0 < ox < w - 1 and grid[oy][ox] == T.WALL:
+        grid[oy][ox] = T.FLOOR
 
 
 _SPAWNABLE = {T.FLOOR, T.GRASS, T.MUD}

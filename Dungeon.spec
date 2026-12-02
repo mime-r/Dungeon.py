@@ -5,7 +5,7 @@ a = Analysis(
     ['Dungeon\\Dungeon.py'],
     pathex=[],
     binaries=[],
-    datas=[('Dungeon/data', 'Dungeon/data')],
+    datas=[('Dungeon/data', 'data')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

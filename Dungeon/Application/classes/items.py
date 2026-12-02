@@ -208,7 +208,7 @@ class DungeonSpell:
 class DungeonSpellBook(DungeonItem):
     """A book that teaches one or more spells when read."""
 
-    symbol = "?"
+    symbol = "="
 
     def __init__(self, name: str, description: str, cost: int, spells: list[str]) -> None:
         super().__init__(name=name, description=description, cost=cost, actions=[ItemUseType.USE])

@@ -1,0 +1,42 @@
+name: Release
+
+# Push a tag like v2.8.0-alpha to build the Windows exe and publish a GitHub release
+# with the itch.io-ready zip attached.
+on:
+  push:
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install build dependencies
+        run: python -m pip install pyinstaller -r requirements.txt
+
+      - name: Build exe and package zip
+        shell: pwsh
+        run: ./scripts/build_release.ps1
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Dungeon-windows
+          path: dist/Dungeon-v*-windows.zip
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Dungeon-v*-windows.zip
+          prerelease: ${{ contains(github.ref_name, 'alpha') || contains(github.ref_name, 'beta') }}
+          generate_release_notes: true

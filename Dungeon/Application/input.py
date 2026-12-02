@@ -14,6 +14,7 @@ A scripted-input hook (:func:`feed_keys`) lets tests and headless smoke runs dri
 the game without a real terminal.
 """
 
+import os
 import sys
 
 # Logical key tokens
@@ -22,11 +23,12 @@ ENTER, ESC, SPACE, TAB, BACKSPACE = "enter", "esc", "space", "tab", "backspace"
 
 # Direction tokens players can produce (arrows + vi-keys), mapped to compass dirs.
 MOVE_KEYS: dict[str, str] = {
-    UP: "n", "k": "n", "w": "n",
+    UP: "n", "k": "n",
     DOWN: "s", "j": "s",
-    LEFT: "w", "h": "w", "a": "w",
+    LEFT: "w", "h": "w",
     RIGHT: "e", "l": "e",
     "y": "nw", "u": "ne", "b": "sw", "n": "se",
+    "home": "nw", "pageup": "ne", "end": "sw", "pagedown": "se",  # numpad with NumLock off
 }
 
 _scripted = None  # optional iterator of keys for tests / headless runs
@@ -61,21 +63,41 @@ def _read_key_windows() -> str:
     return _normalise(ch)
 
 
+_ESC_SEQUENCES = {
+    "[A": UP, "[B": DOWN, "[C": RIGHT, "[D": LEFT,
+    "OA": UP, "OB": DOWN, "OC": RIGHT, "OD": LEFT,  # application keypad mode
+    "[H": "home", "[F": "end", "OH": "home", "OF": "end",
+    "[1~": "home", "[4~": "end", "[5~": "pageup", "[6~": "pagedown", "[3~": "delete",
+}
+
+
 def _read_key_unix() -> str:
+    import select
     import termios
     import tty
 
     fd = sys.stdin.fileno()
-    old = termios.tcgetattr(fd)
+    try:
+        old = termios.tcgetattr(fd)
+    except (termios.error, OSError):
+        # Not a real terminal (pipe, some IDE consoles): fall back to line input.
+        line = sys.stdin.readline()
+        if not line:
+            return ESC
+        return _normalise(line[0]) if line.strip() else ENTER
     try:
         tty.setraw(fd)
-        ch = sys.stdin.read(1)
+        ch = os.read(fd, 1).decode("utf-8", errors="ignore")
         if ch == "\x1b":  # escape sequence (arrow keys) or a bare Escape
-            seq = sys.stdin.read(2)
-            return {
-                "[A": UP, "[B": DOWN, "[C": RIGHT, "[D": LEFT,
-                "[H": "home", "[F": "end",
-            }.get(seq, ESC)
+            seq = ""
+            # A bare Esc has nothing following it; sequences arrive within a few ms.
+            while len(seq) < 4 and select.select([fd], [], [], 0.05)[0]:
+                seq += os.read(fd, 1).decode("utf-8", errors="ignore")
+                if seq[-1].isalpha() or seq[-1] == "~":
+                    break
+            if not seq:
+                return ESC
+            return _ESC_SEQUENCES.get(seq, ESC)
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
     return _normalise(ch)
@@ -130,7 +152,15 @@ def key_pressed() -> bool:
             return False
     try:
         import select
-        rlist, _, _ = select.select([sys.stdin], [], [], 0)
+        import termios
+        import tty
+        fd = sys.stdin.fileno()
+        old = termios.tcgetattr(fd)
+        try:
+            tty.setcbreak(fd)  # see single keys without waiting for Enter
+            rlist, _, _ = select.select([fd], [], [], 0)
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
         return bool(rlist)
     except Exception:
         return False

@@ -19,6 +19,8 @@ from .status import StatusSet
 from .skills import SkillSet, skill_for_weapon
 from .items import DungeonSpell
 
+_SPAWNABLE_FEATURE_TERRAIN = {"floor", "grass", "mud"}
+
 T = config.terrain
 
 DIRS = {
@@ -228,13 +230,18 @@ class DungeonPlayer:
 
     def armor_class(self) -> int:
         """Total AC from all worn armour and Armour skill."""
-        base = sum((piece.ac + getattr(piece, "enchant", 0)) for piece in self.armour.values() if piece)
+        base = sum(
+            piece.ac + (0 if piece.slot == "shield" else getattr(piece, "enchant", 0))
+            for piece in self.armour.values() if piece
+        )
+        if self.status.has("corrosion"):
+            base -= 2 * max(1, self.status.potency("corrosion"))
         if self.skills:
             base += int(self.skills.get_level("Armour") * 0.2)
         # Temporary AC buff (DCSS Protection brand and similar).
         if self.status.has("ac_buff"):
             base += self.status.potency("ac_buff")
-        return base
+        return max(0, base)
 
     def total_encumbrance(self) -> int:
         """Combined encumbrance rating of worn body armour and shield, eased by level
@@ -250,7 +257,7 @@ class DungeonPlayer:
         """Shield SH plus Dodging skill, minus encumbrance. Includes ego bonuses
         (Stealth cloak +EV, Parrying gloves +SH)."""
         shield = self.armour.get("shield")
-        sh = shield.sh if shield else 0
+        sh = (shield.sh + getattr(shield, "enchant", 0)) if shield else 0
         cloak = self.armour.get("cloak")
         if cloak:
             sh += getattr(cloak, "ev_bonus", 0)
@@ -406,7 +413,8 @@ class DungeonPlayer:
                     self.skills.record("Stealth")
                 self._on_enter(cell)
                 return TURN
-            return game.interact_npc(cell.occupant)  # bump an NPC to trade/heal or step past
+            # Bump an NPC to trade/heal; stepping past them costs a turn.
+            return TURN if game.interact_npc(cell.occupant) else 0
 
         if cell.terrain == T.DOOR_CLOSED:
             cell.terrain = T.DOOR_OPEN
@@ -478,7 +486,8 @@ class DungeonPlayer:
                 brand_acc_mod = spec.get("accuracy_mod", 0)
         # Enchantment accuracy bonus (DCSS: +1 to-hit per +1 enchant).
         enchant_acc = getattr(weapon, "enchant", 0)
-        if random.randint(1, 100) <= weapon.accuracy + acc_bonus + brand_acc_mod + enchant_acc:
+        blind_pen = 30 if self.status.has("blind") else 0
+        if random.randint(1, 100) <= weapon.accuracy + acc_bonus + brand_acc_mod + enchant_acc - blind_pen:
             raw = random.randint(weapon.attack_range[0], weapon.attack_range[1])
             enchant = getattr(weapon, "enchant", 0)
             damage = max(1, weapon.base_attack + raw + dmg_bonus + enchant)
@@ -498,6 +507,8 @@ class DungeonPlayer:
                     f"with holy conviction against the {style_text(enemy.name, 'enemy')}![/haste]",
                     drop=damage,
                 )
+            if enemy.status.has("vulnerable"):
+                damage = int(damage * 1.5)
             crit = raw == weapon.attack_range[1]
             template = weapon.texts.critical_hit if crit else weapon.texts.hit
             self.game.message(template.format(enemy_name, weapon_name), drop=damage)
@@ -507,6 +518,9 @@ class DungeonPlayer:
             else:
                 self.apply_weapon_on_hit(weapon, enemy)
                 self.apply_weapon_brand(weapon, enemy)
+                # Brand bonus damage can finish the enemy off.
+                if enemy.health <= 0:
+                    self.game.on_enemy_death(enemy)
         else:
             self.game.message(weapon.texts.missed_hit.format(enemy_name, weapon_name))
 
@@ -544,13 +558,14 @@ class DungeonPlayer:
         # Custom on_hit callback (DCSS-style complex brands)
         if "on_hit" in spec:
             brand_on_hit(brand, self, enemy, self.game)
+        if enemy.health <= 0 or enemy not in self.game.map.enemies:
+            return  # killed or banished by the brand
         # Per-holiness damage bonus (DCSS Holy Wrath vs undead/demonic).
         # Applied as a multiplier on the rolled damage.
         brand_holiness_bonus = spec.get("dmg_pct_vs_holiness", {}).get(
             getattr(enemy, "holiness", "natural"), 0
         )
         if brand_holiness_bonus > 0 and enemy.health > 0:
-            extra = max(1, int(enemy.health * 0 + (enemy.max_health * 0)))  # noqa
             # Apply as bonus damage (re-rolled on the spot). We re-roll once
             # against a fraction of the original rolled raw damage so the brand
             # damage feels like extra "smite" damage, not a fixed nuke.
@@ -622,7 +637,8 @@ class DungeonMap:
             ay, ax = self.altar
             self.matrix[ay][ax].feature = "altar"
         for fy, fx, feat in getattr(layout, "scenery_features", []):
-            self.matrix[fy][fx].feature = feat
+            if self.matrix[fy][fx].terrain in _SPAWNABLE_FEATURE_TERRAIN:
+                self.matrix[fy][fx].feature = feat
 
     # --- geometry -------------------------------------------------------
     def in_bounds(self, y: int, x: int) -> bool:
@@ -674,10 +690,7 @@ class DungeonMap:
         self.visible = set()
         py, px = self.game.player.location
         r = config.depth.sight_radius
-        see_all = (
-            self.game.player.has_see_invisible()
-            or getattr(self.game, "godmode", False)
-        )
+        see_all = getattr(self.game, "godmode", False)
         for y in range(max(0, py - r), min(self.max_y, py + r) + 1):
             for x in range(max(0, px - r), min(self.max_x, px + r) + 1):
                 if (y - py) ** 2 + (x - px) ** 2 > r * r:
@@ -720,7 +733,7 @@ class DungeonMap:
             e for e in self.enemies
             if not getattr(e, "is_summon", False)
             and getattr(e, "health", 0) > 0
-            and (god or (e.y, e.x) in self.visible)
+            and (e.y, e.x) in self.visible
         ]
 
     def visible_summons(self) -> list:

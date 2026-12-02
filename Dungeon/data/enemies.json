@@ -572,7 +572,7 @@
     {
         "name": "Wolf",
         "symbol": "w",
-        "tier": "moderate",
+        "tier": "mid",
         "depth": [
             4,
             8
@@ -6571,7 +6571,7 @@
         "size": "small",
         "constricts": true,
         "on_hit": {
-            "effect": "constrict",
+            "effect": "constricted",
             "chance": 50
         },
         "texts": {
@@ -6610,7 +6610,7 @@
         "swims": true,
         "constricts": true,
         "on_hit": {
-            "effect": "constrict",
+            "effect": "constricted",
             "chance": 60
         },
         "texts": {
@@ -6648,7 +6648,7 @@
         "size": "medium",
         "constricts": true,
         "on_hit": {
-            "effect": "constrict",
+            "effect": "constricted",
             "chance": 50
         },
         "texts": {
@@ -6687,7 +6687,7 @@
         "constricts": true,
         "reach": 2,
         "on_hit": {
-            "effect": "constrict",
+            "effect": "constricted",
             "chance": 60
         },
         "texts": {
@@ -6764,7 +6764,7 @@
         "size": "large",
         "constricts": true,
         "on_hit": {
-            "effect": "constrict",
+            "effect": "constricted",
             "chance": 70
         },
         "texts": {
@@ -6802,7 +6802,7 @@
         "size": "medium",
         "constricts": true,
         "on_hit": {
-            "effect": "constrict",
+            "effect": "constricted",
             "chance": 60
         },
         "texts": {
@@ -6840,7 +6840,7 @@
         "size": "medium",
         "constricts": true,
         "on_hit": {
-            "effect": "constrict",
+            "effect": "constricted",
             "chance": 50
         },
         "texts": {
@@ -6877,7 +6877,7 @@
         "speed": 4,
         "size": "large",
         "on_hit": {
-            "effect": "constrict",
+            "effect": "constricted",
             "chance": 50
         },
         "texts": {
@@ -6915,7 +6915,7 @@
         "size": "large",
         "constricts": true,
         "on_hit": {
-            "effect": "constrict",
+            "effect": "constricted",
             "chance": 50
         },
         "texts": {
@@ -6955,7 +6955,7 @@
         "reach": 2,
         "constricts": true,
         "on_hit": {
-            "effect": "constrict",
+            "effect": "constricted",
             "chance": 60
         },
         "texts": {
@@ -7088,7 +7088,7 @@
         "constricts": true,
         "reach": 2,
         "on_hit": {
-            "effect": "constrict",
+            "effect": "constricted",
             "chance": 60
         },
         "texts": {
@@ -12944,7 +12944,7 @@
         "speed": 4,
         "size": "small",
         "on_hit": {
-            "effect": "regen",
+            "effect": "poison",
             "chance": 30,
             "duration": 5,
             "potency": 1
@@ -17374,7 +17374,7 @@
         "speed": 12,
         "size": "medium",
         "on_hit": {
-            "effect": "might",
+            "effect": "confusion",
             "chance": 30,
             "duration": 4,
             "potency": 1

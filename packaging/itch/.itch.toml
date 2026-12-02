@@ -1,0 +1,11 @@
+# itch.io app manifest: tells the itch desktop app how to launch the game.
+# https://itch.io/docs/itch/integrating/manifest.html
+
+[[actions]]
+name = "play"
+path = "Dungeon.exe"
+console = true
+
+[[actions]]
+name = "Read me"
+path = "README.txt"

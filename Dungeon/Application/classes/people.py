@@ -3,7 +3,9 @@ import json
 import random
 from pathlib import Path
 
-DATA_DIR = Path(__file__).parent.parent.parent / "data"
+from ..utils import data_dir
+
+DATA_DIR = data_dir()
 
 _NAME_POOL: dict | None = None
 

@@ -6,4 +6,8 @@ temp_venv.bat
 .claude/
 Reference-Resources/
 .opencode/
+
+# Player data and build output (never commit)
+savegame.json
 build/
+dist/
